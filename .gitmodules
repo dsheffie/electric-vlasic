@@ -1,0 +1,4 @@
+[submodule "axpcore"]
+	path = axpcore
+	url = git@github.com:dsheffie/axpcore.git
+	branch = alpha

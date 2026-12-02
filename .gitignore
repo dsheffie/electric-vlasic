@@ -1,2 +1,7 @@
 obj_dir/
 *.log
+hdl
+*.o
+*.d
+sim/es40/es40_tb
+arm/es40/es40_arm

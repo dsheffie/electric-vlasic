@@ -1238,9 +1238,14 @@ static const char* l2_state_names[] = {
 };
 
 
+/* --ns-per-cycle : the board model's clock per RTL cycle (es40_board_t::now_ns =
+ * icnt * 2).  default 2 (a notional 500 MHz part); 20 is the Ultra96's 50 MHz, so
+ * its timers tick as often per cycle as they do on the FPGA (es40_arm) */
+static uint32_t g_ns_per_cycle = 2;
+
 static void rtl_uc_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
   if(g_plat) {
-    g_plat_s.icnt = cycle;
+    g_plat_s.icnt = cycle * g_ns_per_cycle / 2;
     plat_beat(addr, st, data, mask);
   }
   else {
@@ -1286,6 +1291,7 @@ int main(int argc, char **argv) {
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
       ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
+      ("ns-per-cycle", po::value<uint32_t>(&g_ns_per_cycle), "board clock per RTL cycle in ns (default 2; 20 = the FPGA's 50 MHz)")
       ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
       ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1UL<<24), "heartbeat for stats")
@@ -2223,7 +2229,7 @@ int main(int argc, char **argv) {
     /* the board's clocked events (the interval timer) run on RTL cycles;
      * its irq_h<5:0> feed ISUM EI<38:33> */
     if(g_plat) {
-      g_plat_s.icnt = cycle;
+      g_plat_s.icnt = cycle * g_ns_per_cycle / 2;
       g_plat->board_tick();
       tb->alpha_eir = g_plat_s.eir & 0x3f;
     }

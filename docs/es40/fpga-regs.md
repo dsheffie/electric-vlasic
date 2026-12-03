@@ -35,10 +35,11 @@ access goes to the window (lane 1).
 
 ## Clock
 
-PL0 = 50 MHz (IOPLL 1500 MHz / 30; `setup_es40.tcl`).  On the MPSoC the PS sets the PL clocks,
-not the bitstream: before running, PL0 must be set to 50 MHz on the board (fclkcfg), or the
-design runs at whatever the last boot left (100 MHz for Henry and Kodiak).  `es40_arm
---ns-per-cycle` (default 20) must match.
+PL0 = 100 MHz (IOPLL 1500 MHz / 15, DIVISOR0 15; `setup_es40.tcl`); the build closes timing
+at a real 10 ns target (2026-12-01: WNS +0.200).  On the MPSoC the PS sets the PL clocks, not the
+bitstream: before running, set PL0 on the board with `devmem 0xFF5E00C0 32 0x01010F00` (100 MHz;
+`0x01011E00` = 50 MHz for the older 50 MHz bits) and check it with `/home/root/freqmeter`.
+`es40_arm --ns-per-cycle` must match the clock: 10 at 100 MHz (the default, 20, is for 50 MHz).
 
 ## Build
 
@@ -48,6 +49,6 @@ design runs at whatever the last boot left (100 MHz for Henry and Kodiak).  `es4
    `~/fpga/ultra96v2-electric-vlasic/ip_repo/axi_is_the_worst_1_0/hdl`.
 2. `vivado -mode batch -source ~/fpga/ultra96v2-electric-vlasic/rebuild_es40.tcl -tclargs impl_11`
    (Kodiak's rebuild script, with its ipshared stale-cache guard).
-3. On the board: build `arm/es40` (`make AXPCORE=... DRV=<naive-driver>`), set PL0 to 50 MHz, load
+3. On the board: build `arm/es40` (`make AXPCORE=... DRV=<naive-driver>`), set PL0 to 100 MHz, load
    the bitstream, then
-   `es40_arm --srm cl67srmrom.exe --stub srom_stub --flash flash.rom --toy toy.rom --dpr dpr.rom [--dqa0 disk.img]`.
+   `es40_arm --ns-per-cycle 10 --srm cl67srmrom.exe --stub srom_stub --flash flash.rom --toy toy.rom --dpr dpr.rom [--dqa0 disk.img]`.

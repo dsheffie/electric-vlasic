@@ -32,4 +32,5 @@ count, so on the FPGA the ARM should read a cycle counter from the PL rather tha
 3. **written** — the ARM program (`arm/es40/`): loads SRM and the stub, sets the reset straps, runs
    `es40_board_t` behind `win_service_one()`, COM1 to the terminal, `alpha_eir` and the board's clock from
    the PL's cycle counter.
-4. `~/fpga/ultra96v2-electric-vlasic` (a clone of Kodiak's project, PL0 at 50 MHz): SRM to `P00>>>` on silicon.
+4. `~/fpga/ultra96v2-electric-vlasic` (a clone of Kodiak's project): SRM to `P00>>>` on silicon at 50 MHz, then 100 MHz;
+   Linux and Tru64 5.0 (IDE, PIO) boot to userspace on silicon.

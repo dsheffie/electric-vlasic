@@ -294,6 +294,12 @@ module es40_soc
       .mem_req_gnt(c_mem_req_gnt),
       .mem_rsp_tag(c_mem_rsp_tag),
       .mem_rsp_load_data(c_mem_rsp_load_data),
+      /* the L2's DMA snoop port : no DMA master yet (dma_snoop_shim, step 3) */
+      .snoop_req_valid(1'b0),
+      .snoop_req_addr('d0),
+      .snoop_req_ack(),
+      .snoop_req_wbinv(1'b0),
+      .snoop_done(),
       .alloc_valid(alloc_valid),
       .alloc_two_valid(alloc_two_valid),
       .iq_one_valid(iq_one_valid),

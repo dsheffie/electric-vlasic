@@ -117,7 +117,7 @@ int main(int argc, char *argv[]) {
       ("flash", po::value<std::string>(&flash), "ES40 boot flash image (2 MB raw) : the SRM environment")
       ("toy", po::value<std::string>(&toy), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr), "ES40 DPR image (ES40-Emu dpr.rom)")
-      ("dqa0", po::value<std::string>(&disk0), "disk image for the primary IDE master (read-only)")
+      ("dqa0", po::value<std::string>(&disk0), "disk image for the primary IDE master (writes stay in memory; the file is never modified)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
       ("ns-per-cycle", po::value<uint32_t>(&g_ns_per_cycle), "PL clock period in ns (20 = 50 MHz) : the board's time base")
       ;

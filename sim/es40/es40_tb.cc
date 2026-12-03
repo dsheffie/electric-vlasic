@@ -630,6 +630,15 @@ std::string getAsmString(uint64_t addr, uint64_t root, bool paging_enabled) {
       return "code page not present";
     }
   }
+  /* Alpha (paging_enabled is rv64's satp, never set) : the 21264's KSEG maps
+   * VA 0xffff.fc00.0000.0000 + pa (43-bit VA, HRM 5.1.4) - the kernel runs
+   * there; another mapped pc would need the TB's PTE, so it prints no insn */
+  if((addr >> 41) == 0x7ffffeUL) {
+    pa = static_cast<int64_t>(addr & ((1UL << 41) - 1));
+  }
+  if(static_cast<uint64_t>(pa) >= (1UL << 32)) {
+    return "(mapped pc)";
+  }
   return getAsmString(mem_r32(s,pa), addr);
 }
 
@@ -1290,7 +1299,7 @@ int main(int argc, char **argv) {
       ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment (and console, if partitioned)")
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
-      ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
+      ("dqa0", po::value<std::string>(&disk0), "disk image for the primary IDE master (writes stay in memory; the file is never modified)")
       ("ns-per-cycle", po::value<uint32_t>(&g_ns_per_cycle), "board clock per RTL cycle in ns (default 2; 20 = the FPGA's 50 MHz)")
       ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
       ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")

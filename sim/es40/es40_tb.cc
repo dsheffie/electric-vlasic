@@ -210,6 +210,42 @@ LOAD(icnt);
 /* 21264 PAL substrate reset state for exec (--palcode) : the harness
  * plays the reset PAL, as alpha_iss's loader does */
 
+/* the RTL DMA mover (es40_soc dma_mover + dma_snoop_shim, lane 1) driven from
+ * the test device at +0x200 (sim/es40/mover_test.c), as axpcore's top.cc drives
+ * its C++ DMA engine :
+ *   +0x200 GPA (guest byte address)  +0x208 LEN (bytes)  +0x210 SEED
+ *   +0x218 DOIT = op                  +0x220 STATUS (0 busy, else 1 | errors << 8)
+ * ops : 1 READ  : guest -> staging (MV_SPA); when the mover is done the staging
+ *                 bytes must equal the checker's memory (the CPU's stores,
+ *                 wherever they were cached), and the 16 sentinel bytes after
+ *                 LEN must be untouched - each bad byte counts an error;
+ *       2 WRITE : staging -> guest; staging is filled with mv_pattern(seed)
+ *                 first, and the checker's memory gets the same bytes at the
+ *                 STATUS read that sees the op done (its STATUS reads replay
+ *                 the RTL's, as axpcore's). */
+static const uint32_t MV_SPA = WIN_STG_PA + 0x800000u;   /* the READ data buffer (scsi-53c810.md) */
+static uint8_t mv_pattern(uint64_t seed, uint64_t i) {
+  return static_cast<uint8_t>(seed ^ (i * 0x9dU) ^ (i >> 7));
+}
+struct mv_status_t {
+  uint64_t value;
+  uint64_t gpa;
+  std::vector<uint8_t> bytes;   /* a finished WRITE's data, for the checker */
+};
+struct mv_t {
+  uint64_t reg[4] = {0};        /* GPA, LEN, SEED, DOIT */
+  bool pending = false;         /* DOIT written, command not yet given to the mover */
+  bool running = false;
+  bool unreported = false;      /* done, the STATUS read that sees it not yet made */
+  uint64_t errors = 0;
+  uint64_t n_cmds = 0, n_bytes = 0;
+  bool busy() const {
+    return pending or running;
+  }
+};
+static mv_t g_mv;
+static std::deque<mv_status_t> g_mv_status;
+
 /* --palcode I/O space (PA<43>) test device (PALCODE.md 2e S5) : 256 bytes
  * of scratch at UC_DEV_BASE and a read-counter beat at +0x100 (each read
  * returns the count, then bumps it, so a duplicated or speculative read
@@ -231,12 +267,14 @@ struct uc_dev_t : public board_t {
   explicit uc_dev_t(const char *w) : who(w) {}
   uint64_t offset(uint64_t pa) const {
     uint64_t off = pa - BASE;
-    if((pa < BASE) || (off >= 0x110)) {
+    if((pa < BASE) || ((off >= 0x110) && ((off < 0x200) || (off >= 0x230)))) {
       std::cerr << who << " : I/O access pa " << std::hex << pa << std::dec << " outside the test device\n";
       abort();
     }
     return off;
   }
+  /* the mover's registers : 8-byte registers, whole */
+  void mv_beat(uint64_t off, bool st, uint8_t *data, uint16_t mask);
   /* one 16-byte beat : data[] in, mask = byte enables (0 for a load) */
   void beat(uint64_t pa16, bool st, uint8_t *data, uint16_t mask) {
     uint64_t off = offset(pa16);
@@ -244,6 +282,14 @@ struct uc_dev_t : public board_t {
     op.beat = pa16;
     op.st = st;
     op.mask = st ? mask : 0;
+    if(off >= 0x200) {
+      for(int b = 0; b < 16; b++) {
+	op.data[b] = (st and ((mask >> b) & 1)) ? data[b] : 0;
+      }
+      mv_beat(off, st, data, mask);
+      log.push_back(op);
+      return;
+    }
     for(int b = 0; b < 16; b++) {
       bool en = st && ((mask >> b) & 1);
       op.data[b] = en ? data[b] : 0;
@@ -279,22 +325,66 @@ struct uc_dev_t : public board_t {
 };
 static uc_dev_t g_rtl_dev("rtl"), g_iss_dev("checker");
 
-static bool uc_logs_equal() {
-  const auto &a = g_iss_dev.log, &b = g_rtl_dev.log;
-  bool ok = (a.size() == b.size());
-  for(size_t i = 0; ok && (i < a.size()); i++) {
-    ok = (a[i].beat == b[i].beat) && (a[i].st == b[i].st) && (a[i].mask == b[i].mask) &&
-      (memcmp(a[i].data, b[i].data, 16) == 0);
-    if(!ok) {
-      std::cout << "I/O op " << i << " differs : checker " << std::hex << a[i].beat << (a[i].st ? " st " : " ld ")
-		<< a[i].mask << " rtl " << b[i].beat << (b[i].st ? " st " : " ld ") << b[i].mask << std::dec << "\n";
+void uc_dev_t::mv_beat(uint64_t off, bool st, uint8_t *data, uint16_t mask) {
+  const bool rtl = (this == &g_rtl_dev);
+  for(int h = 0; h < 2; h++) {
+    uint64_t r = (off - 0x200) / 8 + h;
+    uint16_t hm = (mask >> (8 * h)) & 0xff;
+    if(st and (hm == 0xff) and (r < 4)) {
+      if(rtl) {
+	memcpy(&g_mv.reg[r], data + 8 * h, 8);
+	if(r == 3) {
+	  if(g_mv.busy()) {
+	    std::cerr << "mover : DOIT while busy\n";
+	    abort();
+	  }
+	  g_mv.pending = true;
+	  g_mv.errors = 0;
+	}
+      }
+    }
+    else if(st and (hm != 0)) {
+      std::cerr << who << " : partial store to mover register " << r << "\n";
+      abort();
+    }
+    else if(not(st) and (r == 4)) {
+      uint64_t v = 0;
+      if(rtl) {
+	mv_status_t ms;
+	ms.value = g_mv.busy() ? 0 : (1 | (g_mv.errors << 8));
+	ms.gpa = g_mv.reg[0];
+	if(not(g_mv.busy()) and g_mv.unreported) {
+	  g_mv.unreported = false;
+	  if(g_mv.reg[3] == 2) {
+	    for(uint64_t i = 0; i < g_mv.reg[1]; i++) {
+	      ms.bytes.push_back(mv_pattern(g_mv.reg[2], i));
+	    }
+	  }
+	}
+	v = ms.value;
+	g_mv_status.push_back(ms);
+      }
+      else {
+	/* replay the RTL's read; a finished WRITE lands in this memory now */
+	if(g_mv_status.empty()) {
+	  std::cerr << who << " : mover status read the RTL did not make\n";
+	  abort();
+	}
+	mv_status_t &ms = g_mv_status.front();
+	v = ms.value;
+	if(not(ms.bytes.empty())) {
+	  memcpy(ssa->mem + ms.gpa, ms.bytes.data(), ms.bytes.size());
+	}
+	g_mv_status.pop_front();
+      }
+      memcpy(data + 8 * h, &v, 8);
+    }
+    else if(not(st)) {
+      memset(data + 8 * h, 0, 8);
     }
   }
-  if(a.size() != b.size()) {
-    std::cout << "I/O op count : checker " << a.size() << " rtl " << b.size() << "\n";
-  }
-  return ok;
 }
+
 /* --es40 : the ES40 platform behind the RTL - the core is RTL, the platform
  * is C++ (es40_board_t, the board alpha_iss boots SRM + Linux on).  there is
  * ONE board and the RTL owns it : its uncached beats become device accesses
@@ -1173,6 +1263,133 @@ static void stg_write(uint32_t pa, int opcode, uint16_t mask, const uint8_t *d) 
     }
   }
 }
+/* lane 1 of M00 : a staging access (the window, or the mover's staging side)
+ * or a guest-DRAM access (the mover's guest side), 16B (opcode 4/7, data in
+ * [127:0]) or 64B (5/6) */
+static int g_l1_st = 0;   /* 0 idle, 1 answer, 2 wait for valid to drop */
+static uint8_t g_l1_rdata[64];
+static uint64_t g_l1_guest = 0, g_l1_stg = 0;
+static void lane1_step() {
+  tb->mem2_rsp_valid = 0;
+  if((g_l1_st == 0) and tb->mem2_req_valid) {
+    const uint32_t pa = tb->mem2_req_addr;
+    const int op = tb->mem2_req_opcode;
+    const uint8_t *d = reinterpret_cast<const uint8_t*>(tb->mem2_req_store_data);
+    const bool stg = (pa >= WIN_STG_PA) and ((pa - WIN_STG_PA + 64) <= STG_SIZE);
+    memset(g_l1_rdata, 0, 64);
+    if(stg) {
+      ++g_l1_stg;
+      if((op == 6) or (op == 7)) {
+	stg_write(pa, op, tb->mem2_req_mask, d);
+      }
+      else {
+	memcpy(g_l1_rdata, g_stg + (pa - WIN_STG_PA), (op == 5) ? 64 : 16);
+      }
+    }
+    else {
+      ++g_l1_guest;
+      if(((pa & 15) != 0) or (op == 5) or (op == 6)) {
+	std::cerr << "lane 1 : guest access pa " << std::hex << pa << std::dec << " opcode " << op << "\n";
+	abort();
+      }
+      for(int i = 0; i < 4; i++) {
+	if(op == 7) {
+	  uint32_t m = (tb->mem2_req_mask >> (4*i)) & 15;
+	  uint32_t w;
+	  memcpy(&w, d + 4*i, 4);
+	  uint32_t old = mem_r32(s, pa + 4*i), bm = 0;
+	  for(int b = 0; b < 4; b++) {
+	    if((m >> b) & 1) {
+	      bm |= 0xffU << (8*b);
+	    }
+	  }
+	  mem_w32(s, pa + 4*i, (old & ~bm) | (w & bm));
+	}
+	else {
+	  uint32_t w = mem_r32(s, pa + 4*i);
+	  memcpy(g_l1_rdata + 4*i, &w, 4);
+	}
+      }
+    }
+    g_l1_st = 1;
+  }
+  else if(g_l1_st == 1) {
+    tb->mem2_rsp_valid = 1;
+    memcpy(reinterpret_cast<uint8_t*>(tb->mem2_rsp_load_data), g_l1_rdata, 64);
+    g_l1_st = 2;
+  }
+  else if((g_l1_st == 2) and not(tb->mem2_req_valid)) {
+    g_l1_st = 0;
+  }
+}
+/* once per cycle, before the posedge : give a DOIT to the mover; after it,
+ * dma_done finishes the op */
+static void mv_step_pre() {
+  tb->dma_cmd_valid = 0;
+  if(g_mv.pending and not(tb->dma_busy)) {
+    const uint64_t len = g_mv.reg[1];
+    if((len == 0) or (len > (4U << 20))) {
+      std::cerr << "mover : LEN " << len << " out of range\n";
+      abort();
+    }
+    uint8_t *stg = g_stg + (MV_SPA - WIN_STG_PA);
+    if(g_mv.reg[3] == 2) {
+      for(uint64_t i = 0; i < len; i++) {
+	stg[i] = mv_pattern(g_mv.reg[2], i);
+      }
+    }
+    else {
+      memset(stg, 0xee, len + 16);   /* the sentinel after LEN must survive */
+    }
+    tb->dma_cmd_valid = 1;
+    tb->dma_cmd_to_guest = (g_mv.reg[3] == 2);
+    tb->dma_cmd_gpa = static_cast<uint32_t>(g_mv.reg[0]);
+    tb->dma_cmd_spa = MV_SPA;
+    tb->dma_cmd_len = static_cast<uint32_t>(len);
+    g_mv.pending = false;
+    g_mv.running = true;
+    g_mv.n_cmds++;
+    g_mv.n_bytes += len;
+  }
+}
+static void mv_step_post() {
+  if(not(g_mv.running) or not(tb->dma_done)) {
+    return;
+  }
+  g_mv.running = false;
+  g_mv.unreported = true;
+  if(g_mv.reg[3] == 1) {
+    const uint64_t len = g_mv.reg[1], gpa = g_mv.reg[0];
+    const uint8_t *stg = g_stg + (MV_SPA - WIN_STG_PA);
+    for(uint64_t i = 0; i < len + 16; i++) {
+      uint8_t want = (i < len) ? ssa->mem[gpa + i] : 0xee;
+      if(stg[i] != want) {
+	if(g_mv.errors < 4) {
+	  fprintf(stderr, "[mover] READ gpa %lx len %lu : staging byte %lu = %02x, want %02x\n",
+		  gpa, len, i, stg[i], want);
+	}
+	g_mv.errors++;
+      }
+    }
+  }
+}
+
+static bool uc_logs_equal() {
+  const auto &a = g_iss_dev.log, &b = g_rtl_dev.log;
+  bool ok = (a.size() == b.size());
+  for(size_t i = 0; ok && (i < a.size()); i++) {
+    ok = (a[i].beat == b[i].beat) && (a[i].st == b[i].st) && (a[i].mask == b[i].mask) &&
+      (memcmp(a[i].data, b[i].data, 16) == 0);
+    if(!ok) {
+      std::cout << "I/O op " << i << " differs : checker " << std::hex << a[i].beat << (a[i].st ? " st " : " ld ")
+		<< a[i].mask << " rtl " << b[i].beat << (b[i].st ? " st " : " ld ") << b[i].mask << std::dec << "\n";
+    }
+  }
+  if(a.size() != b.size()) {
+    std::cout << "I/O op count : checker " << a.size() << " rtl " << b.size() << "\n";
+  }
+  return ok;
+}
 static void win_doorbell(void *, uint32_t reg, uint32_t v) {
   switch(reg)
     {
@@ -1506,6 +1723,7 @@ int main(int argc, char **argv) {
   tb->win_ans_hi = 0;
   tb->win_ans_seq = 0;
   tb->mem2_rsp_valid = 0;
+  tb->dma_cmd_valid = 0;
   reset_core(tb, cycle, s->pc);
 
   
@@ -2206,13 +2424,12 @@ int main(int argc, char **argv) {
     }
 
     
-    /* the window's staging-region writes (arm_window's memory port) */
-    tb->mem2_rsp_valid = 0;
-    if(tb->mem2_req_valid) {
-      stg_write(tb->mem2_req_addr, tb->mem2_req_opcode, tb->mem2_req_mask,
-		reinterpret_cast<const uint8_t*>(tb->mem2_req_store_data));
-      tb->mem2_rsp_valid = 1;
-    }
+    /* lane 1 (mem_arbiter : the window's staging writes + the DMA mover) :
+     * one access at a time, answered the cycle after it is seen, and the
+     * arbiter drops valid for a cycle before the next (M00's lane contract) */
+    mv_step_post();
+    lane1_step();
+    mv_step_pre();
     /* the ARM : drain the capture ring into the board */
     while(win_service_one(&g_win)) {
       last_retire = 0;

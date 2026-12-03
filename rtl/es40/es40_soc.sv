@@ -21,7 +21,16 @@
 //
 // The ports are the core's, under the same names (the memory-bus group now
 // being the DRAM side), so the co-sim testbench drives the SoC as it drove the
-// bare core, plus the window's doorbells and its staging-region port.
+// bare core, plus the window's doorbells and lane 1.
+//
+// Lane 1 (mem2_*: M00's second request engine, one access outstanding, 16B or
+// 64B beats, any offset in the FPGA's DRAM window) is shared by mem_arbiter
+// between the window's staging writes and the DMA path: dma_mover (one channel,
+// guest DRAM <-> staging) behind dma_snoop_shim, which snoops every guest beat
+// out of the core's caches through the L2 snoop port (docs/es40/scsi-53c810.md,
+// step 3).  Guest RAM is at offset = PA (below 0x10000000) and staging at
+// 0x1e000000, so a lane-1 address is the PA either way.  The mover's command
+// port (dma_cmd_*) is a top-level port until sym810.sv drives it.
 //
 // GENERATED port list: mirrors axpcore core_l1d_l1i.sv; regenerate it when the
 // core's ports change.
@@ -124,7 +133,15 @@ module es40_soc
 	mem2_req_opcode,
 	mem2_req_store_data,
 	mem2_req_mask,
-	mem2_rsp_valid
+	mem2_rsp_valid,
+	mem2_rsp_load_data,
+	dma_cmd_valid,
+	dma_cmd_to_guest,
+	dma_cmd_gpa,
+	dma_cmd_spa,
+	dma_cmd_len,
+	dma_busy,
+	dma_done
    );
    input logic  clk;
    input logic  reset;
@@ -216,13 +233,33 @@ module es40_soc
    output logic [31:0] win_prod;
    output logic win_pend;
    output logic [31:0] win_pend_seq;
-   // ---- the window's staging-region port (an offset in the FPGA's DRAM window) ----
+   // ---- lane 1 (an offset in the FPGA's DRAM window): staging writes + DMA ----
    output logic mem2_req_valid;
    output logic [31:0] mem2_req_addr;
    output logic [4:0] mem2_req_opcode;
    output logic [511:0] mem2_req_store_data;
    output logic [15:0] mem2_req_mask;
    input logic mem2_rsp_valid;
+   input logic [511:0] mem2_rsp_load_data;
+   // ---- the DMA mover's command port ----
+   input logic dma_cmd_valid;
+   input logic dma_cmd_to_guest;
+   input logic [31:0] dma_cmd_gpa;
+   input logic [31:0] dma_cmd_spa;
+   input logic [23:0] dma_cmd_len;
+   output logic dma_busy;
+   output logic dma_done;
+
+   /* the L2 snoop port, driven by dma_snoop_shim */
+   logic w_snp_req_valid, w_snp_req_ack, w_snp_req_wbinv, w_snp_done;
+   logic [`PA_WIDTH-1:0] w_snp_req_addr;
+
+   /* lane 1: the window's staging writes (arbiter master 0) */
+   logic w_wst_req_valid, w_wst_rsp_valid;
+   logic [31:0] w_wst_req_addr;
+   logic [4:0] w_wst_req_opcode;
+   logic [511:0] w_wst_req_store_data;
+   logic [15:0] w_wst_req_mask;
 
    /* the core's memory bus, ahead of the PA<43> split */
    logic  c_mem_req_valid;
@@ -294,12 +331,12 @@ module es40_soc
       .mem_req_gnt(c_mem_req_gnt),
       .mem_rsp_tag(c_mem_rsp_tag),
       .mem_rsp_load_data(c_mem_rsp_load_data),
-      /* the L2's DMA snoop port : no DMA master yet (dma_snoop_shim, step 3) */
-      .snoop_req_valid(1'b0),
-      .snoop_req_addr('d0),
-      .snoop_req_ack(),
-      .snoop_req_wbinv(1'b0),
-      .snoop_done(),
+      /* the L2's DMA snoop port : dma_snoop_shim */
+      .snoop_req_valid(w_snp_req_valid),
+      .snoop_req_addr(w_snp_req_addr),
+      .snoop_req_ack(w_snp_req_ack),
+      .snoop_req_wbinv(w_snp_req_wbinv),
+      .snoop_done(w_snp_done),
       .alloc_valid(alloc_valid),
       .alloc_two_valid(alloc_two_valid),
       .iq_one_valid(iq_one_valid),
@@ -375,13 +412,100 @@ module es40_soc
       .prod(win_prod),
       .pend(win_pend),
       .pend_seq(win_pend_seq),
+      .mem_req_valid(w_wst_req_valid),
+      .mem_req_addr(w_wst_req_addr),
+      .mem_req_opcode(w_wst_req_opcode),
+      .mem_req_store_data(w_wst_req_store_data),
+      .mem_req_mask(w_wst_req_mask),
+      .mem_rsp_valid(w_wst_rsp_valid)
+      );
+
+   // =====================================================================
+   //  Lane 1: the window's staging writes (master 0) and the DMA path
+   //  (master 1), alternating when both want it.
+   // =====================================================================
+   logic w_mv_req_valid, w_mv_rsp_valid;
+   logic [`PA_WIDTH-1:0] w_mv_req_addr;
+   logic [4:0] w_mv_req_opcode;
+   logic [127:0] w_mv_req_store_data;
+   logic [15:0] w_mv_req_mask;
+   logic [511:0] w_mv_rsp_load_data;
+
+   logic w_dn_req_valid;
+   logic [`PA_WIDTH-1:0] w_dn_req_addr;
+   logic [4:0] w_dn_req_opcode;
+   logic [127:0] w_dn_req_store_data;
+   logic [15:0] w_dn_req_mask;
+   logic [1:0] w_arb_rsp_valid;
+   logic [511:0] w_arb_rsp_load_data;
+
+   dma_mover u_mover
+     (
+      .clk(clk),
+      .reset(reset),
+      .cmd_valid(dma_cmd_valid),
+      .cmd_to_guest(dma_cmd_to_guest),
+      .cmd_gpa(dma_cmd_gpa),
+      .cmd_spa(dma_cmd_spa),
+      .cmd_len(dma_cmd_len),
+      .busy(dma_busy),
+      .done(dma_done),
+      .req_valid(w_mv_req_valid),
+      .req_addr(w_mv_req_addr),
+      .req_opcode(w_mv_req_opcode),
+      .req_store_data(w_mv_req_store_data),
+      .req_mask(w_mv_req_mask),
+      .rsp_valid(w_mv_rsp_valid),
+      .rsp_load_data(w_mv_rsp_load_data[127:0])
+      );
+
+   dma_snoop_shim u_shim
+     (
+      .clk(clk),
+      .reset(reset),
+      .up_req_valid(w_mv_req_valid),
+      .up_req_addr(w_mv_req_addr),
+      .up_req_opcode(w_mv_req_opcode),
+      .up_req_store_data(w_mv_req_store_data),
+      .up_req_mask(w_mv_req_mask),
+      .up_rsp_valid(w_mv_rsp_valid),
+      .up_rsp_load_data(w_mv_rsp_load_data),
+      .dn_req_valid(w_dn_req_valid),
+      .dn_req_addr(w_dn_req_addr),
+      .dn_req_opcode(w_dn_req_opcode),
+      .dn_req_store_data(w_dn_req_store_data),
+      .dn_req_mask(w_dn_req_mask),
+      .dn_rsp_valid(w_arb_rsp_valid[1]),
+      .dn_rsp_load_data(w_arb_rsp_load_data),
+      .snp_req_valid(w_snp_req_valid),
+      .snp_req_addr(w_snp_req_addr),
+      .snp_req_wbinv(w_snp_req_wbinv),
+      .snp_req_ack(w_snp_req_ack),
+      .snp_done(w_snp_done)
+      );
+
+   mem_arbiter #(.N(2), .NSLOT(2), .LG_N(1), .SLOT_MAP(2'b10), .DW(512)) u_lane1
+     (
+      .clk(clk),
+      .reset(reset),
+      .m_req_valid({w_dn_req_valid, w_wst_req_valid}),
+      .m_req_addr({w_dn_req_addr, w_wst_req_addr}),
+      .m_req_store_data({384'd0, w_dn_req_store_data, w_wst_req_store_data}),
+      .m_req_opcode({w_dn_req_opcode, w_wst_req_opcode}),
+      .m_req_mask({w_dn_req_mask, w_wst_req_mask}),
+      .m_rsp_valid(w_arb_rsp_valid),
+      .m_rsp_load_data(w_arb_rsp_load_data),
+      .m_rsp_bad(),
       .mem_req_valid(mem2_req_valid),
       .mem_req_addr(mem2_req_addr),
-      .mem_req_opcode(mem2_req_opcode),
       .mem_req_store_data(mem2_req_store_data),
+      .mem_req_opcode(mem2_req_opcode),
       .mem_req_mask(mem2_req_mask),
-      .mem_rsp_valid(mem2_rsp_valid)
+      .mem_rsp_valid(mem2_rsp_valid),
+      .mem_rsp_load_data(mem2_rsp_load_data),
+      .mem_rsp_bad(1'b0)
       );
+   assign w_wst_rsp_valid = w_arb_rsp_valid[0];
 
    always_comb
      begin

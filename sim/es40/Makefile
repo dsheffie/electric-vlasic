@@ -26,7 +26,7 @@ CORE_CC  = loadelf interpret alpha_interp es40_board sym810 scsi_disk disassembl
 CORE_OBJ = $(addprefix core_,$(addsuffix .o,$(CORE_CC)))
 OBJ      = es40_tb.o verilated.o verilated_fst_c.o $(CORE_OBJ)
 
-SV_SRC = $(RTL)/es40/es40_soc.sv $(RTL)/common/arm_window.sv $(wildcard $(AXPCORE)/*.sv) $(wildcard $(AXPCORE)/*.vh)
+SV_SRC = lint.vlt $(wildcard $(RTL)/es40/*.sv) $(wildcard $(RTL)/common/*.sv) $(wildcard $(AXPCORE)/*.sv) $(wildcard $(AXPCORE)/*.vh)
 VFLAGS ?=
 
 EXE = es40_tb
@@ -40,8 +40,8 @@ $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) --x-assign unique --unroll-count 512 $(VFLAGS) -cc --prefix Vcore_l1d_l1i \
-	  -y $(RTL)/common -y $(AXPCORE) +incdir+$(AXPCORE) \
-	  $(RTL)/es40/es40_soc.sv $(AXPCORE)/alpha_fp.sv +define+PIPETRACE --top-module es40_soc
+	  -y $(RTL)/common -y $(RTL)/es40 -y $(AXPCORE) +incdir+$(AXPCORE) \
+	  lint.vlt $(RTL)/es40/es40_soc.sv $(AXPCORE)/alpha_fp.sv +define+PIPETRACE --top-module es40_soc
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
 es40_tb.o : es40_tb.cc $(ARM)/common/win_service.h obj_dir/Vcore_l1d_l1i__ALL.a

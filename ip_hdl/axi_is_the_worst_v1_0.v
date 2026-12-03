@@ -781,7 +781,16 @@ module axi_is_the_worst_v1_0 #
 	       .mem2_req_opcode(w_mem2_req_opcode),
 	       .mem2_req_store_data(w_mem2_req_store_data),
 	       .mem2_req_mask(w_mem2_req_mask),
-	       .mem2_rsp_valid(w_mem2_rsp_valid)
+	       .mem2_rsp_valid(w_mem2_rsp_valid),
+	       .mem2_rsp_load_data(w_mem2_load_data),
+	       /* the DMA mover's command port: sym810.sv will drive it, nothing does yet */
+	       .dma_cmd_valid(1'b0),
+	       .dma_cmd_to_guest(1'b0),
+	       .dma_cmd_gpa(32'd0),
+	       .dma_cmd_spa(32'd0),
+	       .dma_cmd_len(24'd0),
+	       .dma_busy(),
+	       .dma_done()
 	       );
 
    // tie-offs for the Henry/Kodiak status, debug taps and devices the ES40 does not have

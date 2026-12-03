@@ -1,0 +1,4 @@
+`verilator_config
+// henry's mem_arbiter.sv (copied unchanged): its slot arithmetic mixes int params with narrow
+// slot indices; henry builds with -Wno-WIDTH.  WIDTH stays on for everything else.
+lint_off -rule WIDTH -file "*/rtl/common/mem_arbiter.sv"

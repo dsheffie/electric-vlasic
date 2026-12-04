@@ -22,7 +22,7 @@ CXXFLAGS       = -std=c++14 -g -O3 -fomit-frame-pointer -I$(VERILATOR_INC) -I$(V
 LIBS           = -lboost_program_options -lboost_serialization -lunwind -lpthread
 
 # axpcore's checker, board model and helpers, built here from the core tree
-CORE_CC  = loadelf interpret alpha_interp es40_board sym810 scsi_disk disassemble helper saveState syscall temu_code
+CORE_CC  = loadelf interpret alpha_interp es40_board sym810 s3vga scsi_disk disassemble helper saveState syscall temu_code
 CORE_OBJ = $(addprefix core_,$(addsuffix .o,$(CORE_CC)))
 OBJ      = es40_tb.o verilated.o verilated_fst_c.o $(CORE_OBJ)
 

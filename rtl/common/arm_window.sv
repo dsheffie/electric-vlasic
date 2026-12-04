@@ -63,6 +63,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
     input  logic [31:0]           ans_seq,        // {18'd0, recno[13:0]}
     // ---- debug readback ----
     output logic [31:0]           prod,
+    output logic                  drained,        // every record so far consumed by the ARM
     output logic                  pend,
     output logic [31:0]           pend_seq,
     // ---- one memory port (the staging region) ----
@@ -111,6 +112,9 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
    assign done           = r_done;
    assign rdata          = r_rdata;
    assign prod           = r_published;
+   /* the ARM consumes a record after serving it (win_service.h), so once cons
+    * reaches assigned every earlier access has had its effect on the board */
+   assign drained        = (r_assigned == cons);
    assign pend           = r_wait;
    assign pend_seq       = r_wait_seq;
 

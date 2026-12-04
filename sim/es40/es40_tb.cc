@@ -14,6 +14,7 @@
 #include "win_service.h"
 #include "alpha_interp.hh"
 #include "es40_board.hh"
+#include <array>
 #include <deque>
 #include <queue>
 #include <signal.h>
@@ -405,6 +406,23 @@ struct io_op_t {
 };
 static std::deque<io_op_t> g_rtl_io_rd, g_rtl_io_wr, g_chk_io_wr;
 static uint64_t g_io_reads = 0, g_io_writes = 0;
+static uint64_t g_rtl_io_reads_made = 0;   /* RTL device reads so far (g_rtl_io_rd pushes) */
+/* a device's guest-memory write (the 53C810's, on lane 1) reaches the checker's
+ * memory at its replay of the first device read the RTL made after it: the CPU
+ * can only have ordered a load after the write through such a read (status,
+ * interrupt) */
+struct dma_wr_t {
+  uint64_t after_reads;
+  uint32_t pa;
+  uint8_t v;
+};
+static std::deque<dma_wr_t> g_dma_wr;
+static void dma_wr_apply(uint64_t reads) {
+  while(not(g_dma_wr.empty()) and (g_dma_wr.front().after_reads <= reads)) {
+    ssa->mem[g_dma_wr.front().pa] = g_dma_wr.front().v;
+    g_dma_wr.pop_front();
+  }
+}
 
 static void io_mismatch(const char *what, const io_op_t *chk, const io_op_t *rtl) {
   std::cout << "device " << what << " differs :";
@@ -437,6 +455,28 @@ static void io_writes_match() {
   }
 }
 
+/* --ns-per-cycle : the board model's clock per RTL cycle (es40_board_t::now_ns =
+ * icnt * 2).  default 2 (a notional 500 MHz part); 20 is the Ultra96's 50 MHz, so
+ * its timers tick as often per cycle as they do on the FPGA (es40_arm) */
+static uint32_t g_ns_per_cycle = 2;
+
+/* --sym810 : es40_soc decodes the 53C810's registers; an access the board
+ * model would route to its own (C++) copy means the two decodes differ */
+static bool g_sym = false;
+static void sym_not_board(uint64_t pa) {
+  if(not(g_sym)) {
+    return;
+  }
+  uint64_t p = (pa & (1UL << 43)) ? (pa & 0x807ffffffffUL) : pa;
+  bool io = (p >= 0x801fc000000UL) && (p < 0x801fe000000UL) && g_plat->sym_io_hit(p & 0x1ffffff);
+  bool mem = (p >= 0x80000000000UL) && (p < 0x80100000000UL) && g_plat->sym_mem_hit(static_cast<uint32_t>(p));
+  bool cfg = (p >= 0x801fe000000UL) && (p < 0x801ff000000UL) && (((p >> 8) & 0xffff) == (3 << 3)) && ((p & 0x80) != 0);
+  if(io or mem or cfg) {
+    std::cerr << "es40 : the board got a 53C810 register access, pa " << std::hex << pa << std::dec << "\n";
+    abort();
+  }
+}
+
 /* one RTL uncached beat : 16-byte aligned addr, mask = byte enables */
 static void plat_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
   int off = (mask == 0) ? 0 : __builtin_ctz(mask);
@@ -452,6 +492,7 @@ static void plat_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
   op.pa = addr + off;
   op.bytes = bytes;
   op.v = 0;
+  sym_not_board(op.pa);
   if(st) {
     memcpy(&op.v, data + off, bytes);
     g_plat->io_write(op.pa, op.v, bytes);
@@ -462,6 +503,7 @@ static void plat_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
     op.v = g_plat->io_read(op.pa, bytes);
     memcpy(data + off, &op.v, bytes);
     g_rtl_io_rd.push_back(op);
+    ++g_rtl_io_reads_made;
   }
 }
 
@@ -480,6 +522,7 @@ struct replay_board_t : public board_t {
       io_mismatch("read", &chk, &rtl);
     }
     g_rtl_io_rd.pop_front();
+    dma_wr_apply(g_io_reads);
     ++g_io_reads;
     return rtl.v;
   }
@@ -1266,6 +1309,7 @@ static void stg_write(uint32_t pa, int opcode, uint16_t mask, const uint8_t *d) 
 /* lane 1 of M00 : a staging access (the window, or the mover's staging side)
  * or a guest-DRAM access (the mover's guest side), 16B (opcode 4/7, data in
  * [127:0]) or 64B (5/6) */
+static void sym_lane1_guest(uint32_t pa, int op, uint16_t mask, const uint8_t *d);
 static int g_l1_st = 0;   /* 0 idle, 1 answer, 2 wait for valid to drop */
 static uint8_t g_l1_rdata[64];
 static uint64_t g_l1_guest = 0, g_l1_stg = 0;
@@ -1288,6 +1332,7 @@ static void lane1_step() {
     }
     else {
       ++g_l1_guest;
+      sym_lane1_guest(pa, op, tb->mem2_req_mask, d);
       if(((pa & 15) != 0) or (op == 5) or (op == 6)) {
 	std::cerr << "lane 1 : guest access pa " << std::hex << pa << std::dec << " opcode " << op << "\n";
 	abort();
@@ -1390,6 +1435,340 @@ static bool uc_logs_equal() {
   }
   return ok;
 }
+
+/* --sym810 : the 53C810 is RTL (sym810.sv in es40_soc).  The board model keeps
+ * only its PCI configuration header (es40_board_t sym_present, pci0.3) and the
+ * Pchip0 DMA windows, which drive the RTL's sym_cfg_* / sym_win_* every cycle,
+ * and takes INTA/ from sym_irq into Cchip DRIR<16>.  The checker replays the
+ * CPU's register reads like any device read, and gets the controller's
+ * guest-memory writes at its replay of the first device read the RTL made after
+ * them (dma_wr_apply).
+ *
+ * axpcore's sym810_t runs as a shadow of the RTL, an instruction at a time: the
+ * cycle after the RTL finishes a SCRIPTS instruction (sym_insn_done) the shadow
+ * is run to the same count (sym810_t::insns) and the register files and carry
+ * are compared, and every register access the CPU makes is made on the shadow too,
+ * its read values and INTA/ compared.  The shadow's PCI master cycles are served
+ * from what the RTL read on lane 1 (the latest beat of each 16-byte line), and its
+ * writes must match the RTL's byte for byte, so what is compared is transactions,
+ * not timing. */
+static std::map<uint32_t, std::array<uint8_t, 16>> g_l1_seen;   /* RTL guest reads, latest per line */
+static std::map<uint32_t, std::deque<uint8_t>> g_l1_wrote;      /* RTL guest bytes written, unmatched */
+static uint64_t g_sym_rtl_insns = 0, g_sym_accesses = 0, g_sym_dma_bytes = 0;
+static bool g_sym_irq = false;
+
+static void sym_fail(const char *what) {
+  std::cout << "sym810 : " << what << " (rtl insn " << g_sym_rtl_insns << ", cycle " << cycle << ")" << std::endl;
+  abort();
+}
+
+static void sym_lane1_guest(uint32_t pa, int op, uint16_t mask, const uint8_t *d) {
+  if(not(g_sym)) {
+    return;
+  }
+  if(op == 4) {
+    std::array<uint8_t, 16> b;
+    for(int i = 0; i < 16; i++) {
+      b[i] = s->mem[pa + i];
+    }
+    g_l1_seen[pa] = b;
+  }
+  else if(op == 7) {
+    for(int i = 0; i < 16; i++) {
+      if((mask >> i) & 1) {
+	g_l1_wrote[pa + i].push_back(d[i]);
+	dma_wr_t w;
+	w.after_reads = g_rtl_io_reads_made;
+	w.pa = pa + i;
+	w.v = d[i];
+	g_dma_wr.push_back(w);
+	++g_sym_dma_bytes;
+      }
+    }
+  }
+}
+
+struct sym_shadow_host_t : public sym810_host_t {
+  uint64_t ns = 0;
+  bool irq = false;
+  uint8_t seen_byte(uint64_t pa) {
+    auto it = g_l1_seen.find(static_cast<uint32_t>(pa & ~15UL));
+    if(it == g_l1_seen.end()) {
+      char m[96];
+      snprintf(m, sizeof(m), "the shadow read pa %lx, which the RTL never read", pa);
+      sym_fail(m);
+    }
+    return it->second[pa & 15];
+  }
+  /* es40_board_t::pci_window, with the PTE from what the RTL read */
+  bool window(uint32_t addr, uint64_t &pa, uint32_t &lim) {
+    for(int w = 0; w < 4; w++) {
+      uint64_t wsba = g_plat->pchip[0].wsba[w];
+      if(!(wsba & 1)) {
+	continue;
+      }
+      uint32_t m = static_cast<uint32_t>(g_plat->pchip[0].wsm[w] & 0xfff00000) | 0xfffff;
+      if(((addr ^ static_cast<uint32_t>(wsba)) & ~m) != 0) {
+	continue;
+      }
+      uint64_t tba = g_plat->pchip[0].tba[w];
+      if(wsba & 2) {
+	uint64_t pte_pa = (tba & ~static_cast<uint64_t>(m >> 10)) | (((addr & m) >> 13) << 3);
+	if(pte_pa + 8 > (1UL << 28)) {
+	  return false;
+	}
+	uint64_t pte = 0;
+	for(int i = 0; i < 8; i++) {
+	  pte |= static_cast<uint64_t>(seen_byte(pte_pa + i)) << (8*i);
+	}
+	if(!(pte & 1)) {
+	  return false;
+	}
+	pa = (((pte >> 1) & 0x3fffff) << 13) | (addr & 0x1fff);
+	lim = 0x2000 - (addr & 0x1fff);
+      }
+      else {
+	pa = (tba & ~static_cast<uint64_t>(m)) | (addr & m);
+	lim = m - (addr & m) + 1;
+      }
+      return true;
+    }
+    return false;
+  }
+  /* es40_board_t::pci_master */
+  bool master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, bool io);
+  bool pci_master_read(uint32_t addr, uint8_t *buf, uint32_t n, bool io) override {
+    return master(addr, buf, n, false, io);
+  }
+  bool pci_master_write(uint32_t addr, const uint8_t *buf, uint32_t n, bool io) override {
+    return master(addr, const_cast<uint8_t *>(buf), n, true, io);
+  }
+  void pci_intr(bool level) override {
+    irq = level;
+  }
+  uint64_t guest_ns() const override {
+    return ns;
+  }
+};
+static sym_shadow_host_t g_shadow_host;
+static sym810_t g_shadow;
+
+bool sym_shadow_host_t::master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, bool io) {
+  while(n != 0) {
+    uint32_t c;
+    if(io ? g_plat->sym_io_hit(addr) : g_plat->sym_mem_hit(addr)) {
+      c = std::min<uint32_t>(n, 0x100 - (addr & 0xff));
+      for(uint32_t i = 0; i < c; i++) {
+	if(wr) {
+	  g_shadow.write8((addr + i) & 0xff, buf[i]);
+	}
+	else {
+	  buf[i] = g_shadow.read8((addr + i) & 0xff);
+	}
+      }
+    }
+    else {
+      uint64_t pa;
+      uint32_t lim;
+      if(io || !window(addr, pa, lim)) {
+	return false;
+      }
+      c = std::min(n, lim);
+      if(pa + c > (1UL << 28)) {
+	return false;
+      }
+      for(uint32_t i = 0; i < c; i++) {
+	if(wr) {
+	  auto it = g_l1_wrote.find(static_cast<uint32_t>(pa + i));
+	  if((it == g_l1_wrote.end()) or it->second.empty()) {
+	    char m[96];
+	    snprintf(m, sizeof(m), "the shadow wrote pa %lx = %02x, the RTL did not", pa + i, buf[i]);
+	    sym_fail(m);
+	  }
+	  if(it->second.front() != buf[i]) {
+	    char m[96];
+	    snprintf(m, sizeof(m), "pa %lx : the shadow wrote %02x, the RTL %02x", pa + i, buf[i], it->second.front());
+	    sym_fail(m);
+	  }
+	  it->second.pop_front();
+	  if(it->second.empty()) {
+	    g_l1_wrote.erase(it);
+	  }
+	}
+	else {
+	  buf[i] = seen_byte(pa + i);
+	}
+      }
+    }
+    addr += c;
+    buf += c;
+    n -= c;
+  }
+  return true;
+}
+
+/* run the shadow until it has finished as many instructions as the RTL */
+static void sym_shadow_run_to(uint64_t n) {
+  int stuck = 0;
+  while(g_shadow.insns < n) {
+    uint64_t before = g_shadow.insns;
+    /* the instruction first, then the timers : the shadow lags, and what the
+     * RTL did before a timer fired (fetch the instruction that then waits
+     * for the selection, say) comes first */
+    if(g_shadow.running) {
+      g_shadow.step();
+    }
+    g_shadow.timers();
+    if(g_shadow.insns == before) {
+      if(++stuck > 256) {
+	sym_fail("the shadow cannot finish the instruction the RTL did");
+      }
+    }
+    else {
+      stuck = 0;
+    }
+  }
+}
+
+/* an instruction the RTL finished : the cycle it did, and its registers then */
+struct sym_pulse_t {
+  uint64_t cycle;
+  uint8_t regs[0x60];
+  bool carry;
+  uint32_t insn_dsp;
+};
+static std::deque<sym_pulse_t> g_sym_pulses;
+
+/* the shadow's clock for an event the RTL made at cycle c : the RTL acted on
+ * the registers of cycle c - 1 (its timers compare and its instructions execute
+ * a cycle before the effects show) */
+static void sym_shadow_at(uint64_t c) {
+  g_shadow_host.ns = (c - 1) * g_ns_per_cycle;
+}
+
+static void sym_pulse_check(const sym_pulse_t &p) {
+  ++g_sym_rtl_insns;
+  sym_shadow_at(p.cycle);
+  sym_shadow_run_to(g_sym_rtl_insns);
+  for(int i = 0; i < 0x60; i++) {
+    if(p.regs[i] != g_shadow.reg[i]) {
+      char m[128];
+      snprintf(m, sizeof(m), "after the insn at %08x (rtl %08x) reg %02x : shadow %02x rtl %02x",
+	       g_shadow.insn_dsp, p.insn_dsp, i, g_shadow.reg[i], p.regs[i]);
+      sym_fail(m);
+    }
+  }
+  if(p.carry != g_shadow.carry) {
+    sym_fail("carry differs");
+  }
+  if(g_shadow.insn_dsp != p.insn_dsp) {
+    char m[96];
+    snprintf(m, sizeof(m), "insn address : shadow %08x rtl %08x", g_shadow.insn_dsp, p.insn_dsp);
+    sym_fail(m);
+  }
+}
+
+/* once per cycle, before the posedge.  The order the shadow sees things in is
+ * the RTL's: an instruction's effects are visible from the cycle of its pulse,
+ * and a register access done this cycle made its (last) byte access two cycles
+ * ago, so events are taken two cycles late, oldest first, pulses before an
+ * access of the same cycle */
+static void sym_step() {
+  if(not(g_sym)) {
+    return;
+  }
+  /* the board's view : configuration header and windows in, INTA/ out */
+  const es40_board_t::pci_fn_t &f = g_plat->pci[es40_board_t::SYM_SLOT];
+  tb->sym_cfg_cmd = f.cfg[0x04];
+  g_shadow.pci_cmd = f.cfg[0x04];
+  tb->sym_io_base = g_plat->cfg32(es40_board_t::SYM_SLOT, 0x10) >> 8;
+  tb->sym_mem_base = g_plat->cfg32(es40_board_t::SYM_SLOT, 0x14) >> 8;
+  uint32_t en = 0, sg = 0;
+  uint64_t base = 0, mask = 0;
+  for(int w = 0; w < 4; w++) {
+    en |= (g_plat->pchip[0].wsba[w] & 1) << w;
+    sg |= ((g_plat->pchip[0].wsba[w] >> 1) & 1) << w;
+    base |= ((g_plat->pchip[0].wsba[w] >> 20) & 0xfff) << (12*w);
+    mask |= ((g_plat->pchip[0].wsm[w] >> 20) & 0xfff) << (12*w);
+  }
+  tb->sym_win_en = en;
+  tb->sym_win_sg = sg;
+  tb->sym_win_base = base;
+  tb->sym_win_mask = mask;
+  /* 4 x 25 bits of TBA<34:10> */
+  uint32_t *tba = reinterpret_cast<uint32_t *>(tb->sym_win_tba);
+  memset(tba, 0, 16);
+  for(int w = 0; w < 4; w++) {
+    uint64_t t = (g_plat->pchip[0].tba[w] >> 10) & 0x1ffffff;
+    for(int b = 0; b < 25; b++) {
+      if((t >> b) & 1) {
+	int bit = 25*w + b;
+	tba[bit / 32] |= 1U << (bit % 32);
+      }
+    }
+  }
+  tb->sym_ns_per_cycle = g_ns_per_cycle;
+  if(static_cast<bool>(tb->sym_irq) != g_sym_irq) {
+    g_sym_irq = tb->sym_irq;
+    g_plat->pci_intr(g_sym_irq);
+  }
+
+  if(tb->sym_insn_done) {
+    sym_pulse_t p;
+    p.cycle = cycle;
+    memcpy(p.regs, tb->sym_dbg_regs, 0x60);
+    p.carry = tb->sym_dbg_carry;
+    p.insn_dsp = tb->sym_insn_dsp;
+    g_sym_pulses.push_back(p);
+  }
+  while(not(g_sym_pulses.empty()) and (g_sym_pulses.front().cycle + 2 <= cycle)) {
+    sym_pulse_check(g_sym_pulses.front());
+    g_sym_pulses.pop_front();
+  }
+  /* a register access the CPU made */
+  if(tb->sym_acc_done) {
+    uint16_t m = tb->sym_acc_mask;
+    int off = (m == 0) ? 0 : __builtin_ctz(m);
+    int bytes = __builtin_popcount(m);
+    const uint8_t *wd = reinterpret_cast<const uint8_t *>(tb->sym_acc_wdata);
+    const uint8_t *rd = reinterpret_cast<const uint8_t *>(tb->sym_acc_rdata);
+    io_op_t op;
+    op.pa = tb->sym_acc_pa + off;
+    op.bytes = bytes;
+    op.v = 0;
+    memcpy(&op.v, (tb->sym_acc_st ? wd : rd) + off, bytes);
+    sym_shadow_at(cycle - 2);
+    g_shadow.timers();
+    for(int i = 0; i < bytes; i++) {
+      uint32_t r = (op.pa + i) & 0xff;
+      if(tb->sym_acc_st) {
+	g_shadow.write8(r, wd[off + i]);
+      }
+      else {
+	uint8_t v = g_shadow.read8(r);
+	if(v != rd[off + i]) {
+	  char msg[96];
+	  snprintf(msg, sizeof(msg), "CPU read of reg %02x : shadow %02x rtl %02x", r & 0x7f, v, rd[off + i]);
+	  sym_fail(msg);
+	}
+      }
+    }
+    /* INTA/ (registered : it shows this access) once SCRIPTS is not running */
+    if(not(g_shadow.running) and (static_cast<bool>(tb->sym_irq) != g_shadow_host.irq)) {
+      sym_fail("INTA/ differs after a register access");
+    }
+    if(tb->sym_acc_st) {
+      g_rtl_io_wr.push_back(op);
+      io_writes_match();
+    }
+    else {
+      g_rtl_io_rd.push_back(op);
+      ++g_rtl_io_reads_made;
+    }
+    ++g_sym_accesses;
+  }
+}
+
 static void win_doorbell(void *, uint32_t reg, uint32_t v) {
   switch(reg)
     {
@@ -1464,10 +1843,6 @@ static const char* l2_state_names[] = {
 };
 
 
-/* --ns-per-cycle : the board model's clock per RTL cycle (es40_board_t::now_ns =
- * icnt * 2).  default 2 (a notional 500 MHz part); 20 is the Ultra96's 50 MHz, so
- * its timers tick as often per cycle as they do on the FPGA (es40_arm) */
-static uint32_t g_ns_per_cycle = 2;
 
 static void rtl_uc_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
   if(g_plat) {
@@ -1517,6 +1892,7 @@ int main(int argc, char **argv) {
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
       ("dqa0", po::value<std::string>(&disk0), "disk image for the primary IDE master (writes stay in memory; the file is never modified)")
+      ("sym810", po::value<bool>(&g_sym)->default_value(false), "with --es40 : the 53C810 at pci0.3 is the RTL's (sym810.sv), shadowed by axpcore's sym810_t")
       ("ns-per-cycle", po::value<uint32_t>(&g_ns_per_cycle), "board clock per RTL cycle in ns (default 2; 20 = the FPGA's 50 MHz)")
       ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
       ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
@@ -1631,6 +2007,17 @@ int main(int argc, char **argv) {
       if(use_es40) {
 	g_plat = new es40_board_t(&g_plat_s, 28);
 	ssa->board = &g_replay_board;
+	if(g_sym) {
+	  /* the board keeps the configuration header; registers, SCRIPTS and
+	   * INTA/ are the RTL's */
+	  g_plat->sym_present = true;
+	  g_plat->sym_cfg_reset();
+	  g_shadow.host = &g_shadow_host;
+	}
+      }
+      else if(g_sym) {
+	std::cerr << "--sym810 needs --es40 true\n";
+	return -1;
       }
       if(not(srm_rom.empty())) {
 	/* ES40 SRM from reset : the console where the SROM leaves it (in
@@ -2430,6 +2817,7 @@ int main(int argc, char **argv) {
     mv_step_post();
     lane1_step();
     mv_step_pre();
+    sym_step();
     /* the ARM : drain the capture ring into the board */
     while(win_service_one(&g_win)) {
       last_retire = 0;
@@ -2473,6 +2861,14 @@ int main(int argc, char **argv) {
   tb->final();
   t0 = timestamp() - t0;
 
+  if(g_sym) {
+    while(not(g_sym_pulses.empty())) {
+      sym_pulse_check(g_sym_pulses.front());
+      g_sym_pulses.pop_front();
+    }
+    /* the 53C810's writes the CPU never ordered with a device read */
+    dma_wr_apply(~0UL);
+  }
   if(enable_checker) {
     int mem_eq = memcmp(globals::is_alpha ? ssa->mem : ss->mem, s->mem, 1UL<<32);
     if(mem_eq != 0 and globals::is_alpha) {
@@ -2508,6 +2904,14 @@ int main(int argc, char **argv) {
       else {
 	std::cout << "device ops left unmatched : rtl reads " << g_rtl_io_rd.size() << ", rtl writes "
 		  << g_rtl_io_wr.size() << ", checker writes " << g_chk_io_wr.size() << "\n";
+	mem_eq = 1;
+      }
+    }
+    if(g_sym) {
+      std::cout << "sym810 : " << g_sym_rtl_insns << " SCRIPTS instructions, " << g_sym_accesses
+		<< " register accesses, " << g_sym_dma_bytes << " bytes written, shadow at "
+		<< g_shadow.insns << " instructions, " << g_l1_wrote.size() << " written bytes unmatched\n";
+      if((g_shadow.insns != g_sym_rtl_insns) or not(g_l1_wrote.empty())) {
 	mem_eq = 1;
       }
     }

@@ -141,7 +141,27 @@ module es40_soc
 	dma_cmd_spa,
 	dma_cmd_len,
 	dma_busy,
-	dma_done
+	dma_done,
+	sym_cfg_cmd,
+	sym_io_base,
+	sym_mem_base,
+	sym_win_en,
+	sym_win_sg,
+	sym_win_base,
+	sym_win_mask,
+	sym_win_tba,
+	sym_ns_per_cycle,
+	sym_irq,
+	sym_insn_done,
+	sym_insn_dsp,
+	sym_acc_done,
+	sym_acc_st,
+	sym_acc_pa,
+	sym_acc_mask,
+	sym_acc_wdata,
+	sym_acc_rdata,
+	sym_dbg_regs,
+	sym_dbg_carry
    );
    input logic  clk;
    input logic  reset;
@@ -249,6 +269,29 @@ module es40_soc
    input logic [23:0] dma_cmd_len;
    output logic dma_busy;
    output logic dma_done;
+   // ---- the 53C810 (sym810): PCI config and Pchip0 DMA windows from the board model ----
+   input logic [7:0] sym_cfg_cmd;
+   input logic [31:8] sym_io_base;
+   input logic [31:8] sym_mem_base;
+   input logic [3:0] sym_win_en;
+   input logic [3:0] sym_win_sg;
+   input logic [3:0][11:0] sym_win_base;
+   input logic [3:0][11:0] sym_win_mask;
+   input logic [3:0][24:0] sym_win_tba;
+   input logic [7:0] sym_ns_per_cycle;
+   output logic sym_irq;
+   output logic sym_insn_done;
+   output logic [31:0] sym_insn_dsp;
+   /* the CPU's accesses to the 53C810's registers, for es40_tb (the checker
+    * replays the reads; unconnected on the FPGA) */
+   output logic sym_acc_done;
+   output logic sym_acc_st;
+   output logic [`IO_PA_WIDTH-1:0] sym_acc_pa;
+   output logic [15:0] sym_acc_mask;
+   output logic [127:0] sym_acc_wdata;
+   output logic [127:0] sym_acc_rdata;
+   output logic [8*96-1:0] sym_dbg_regs;
+   output logic sym_dbg_carry;
 
    /* the L2 snoop port, driven by dma_snoop_shim */
    logic w_snp_req_valid, w_snp_req_ack, w_snp_req_wbinv, w_snp_done;
@@ -376,9 +419,53 @@ module es40_soc
    logic [`LG_L2_REQ_TAGS-1:0] r_win_tag, n_win_tag;
    logic [127:0] r_win_rdata, n_win_rdata;
    wire w_io = c_mem_req_uncached;
-   wire w_win_sel = c_mem_req_valid & w_io & !r_win_busy;
+   wire w_win_drained;
+   wire w_io_sel;
    wire w_win_done;
    wire [127:0] w_win_rdata;
+
+   /* the 53C810's operating registers (es40_board_t io_read/io_write): the I/O BAR
+    * in hose 0 PCI I/O (801.fc00.0000, 32 MB), the memory BAR in hose 0 dense
+    * memory (800.0000.0000 + PCI address), and configuration registers 80h-FFh
+    * of bus 0 device 3 (801.fe00.0000, Table 3-2); the board ignores PA<42:35>
+    * for I/O.  The board model sets the BARs before it answers the window's
+    * configuration write, so the decode is in place before the next access */
+   wire [43:0] w_pio = {c_mem_req_addr[43], 8'd0, c_mem_req_addr[34:0]};
+   wire w_sym_io = sym_cfg_cmd[0] & (sym_io_base != 24'd0) & (w_pio[43:25] == 19'h400fe) &
+	(sym_io_base[31:25] == 7'd0) & (w_pio[24:8] == sym_io_base[24:8]);
+   wire w_sym_mem = sym_cfg_cmd[1] & (sym_mem_base != 24'd0) & (w_pio[43:32] == 12'h800) &
+	(w_pio[31:8] == sym_mem_base);
+   wire w_sym_cfg = (w_pio[43:24] == 20'h801fe) & (w_pio[23:16] == 8'd0) & (w_pio[15:11] == 5'd3) &
+	(w_pio[10:8] == 3'd0) & w_pio[7];
+   wire w_sym_hit = w_sym_io | w_sym_mem | w_sym_cfg;
+   /* a 53C810 register access waits until the window is drained: the CPU's
+    * stores through it are posted, and one that sets the controller's BARs or
+    * the Pchip windows must take effect before it */
+   assign w_io_sel = c_mem_req_valid & w_io & !r_win_busy & (!w_sym_hit | w_win_drained);
+   wire w_win_sel = w_io_sel & !w_sym_hit;
+   wire w_sym_sel = w_io_sel & w_sym_hit;
+   wire w_sym_done;
+   wire [127:0] w_sym_rdata;
+   logic r_sym_st;
+   logic [`IO_PA_WIDTH-1:0] r_sym_pa;
+   logic [15:0] r_sym_mask;
+   logic [127:0] r_sym_wdata;
+   assign sym_acc_done = w_sym_done;
+   assign sym_acc_st = r_sym_st;
+   assign sym_acc_pa = r_sym_pa;
+   assign sym_acc_mask = r_sym_mask;
+   assign sym_acc_wdata = r_sym_wdata;
+   assign sym_acc_rdata = w_sym_rdata;
+   always_ff @(posedge clk)
+     begin
+	if(w_sym_sel)
+	  begin
+	     r_sym_st <= (c_mem_req_opcode == 5'd7);
+	     r_sym_pa <= c_mem_req_addr;
+	     r_sym_mask <= c_mem_req_mask;
+	     r_sym_wdata <= c_mem_req_store_data[127:0];
+	  end
+     end // always_ff
    wire w_win_deliver = r_win_rsp & !mem_rsp_valid;
 
    assign mem_req_valid = c_mem_req_valid & !w_io;
@@ -388,7 +475,7 @@ module es40_soc
    assign mem_req_opcode = c_mem_req_opcode;
    assign mem_req_mask = c_mem_req_mask;
    assign mem_req_uncached = 1'b0;
-   assign c_mem_req_gnt = w_io ? w_win_sel : mem_req_gnt;
+   assign c_mem_req_gnt = w_io ? w_io_sel : mem_req_gnt;
 
    assign c_mem_rsp_valid = mem_rsp_valid | w_win_deliver;
    assign c_mem_rsp_tag = mem_rsp_valid ? mem_rsp_tag : r_win_tag;
@@ -410,6 +497,7 @@ module es40_soc
       .ans_hi(win_ans_hi),
       .ans_seq(win_ans_seq),
       .prod(win_prod),
+      .drained(w_win_drained),
       .pend(win_pend),
       .pend_seq(win_pend_seq),
       .mem_req_valid(w_wst_req_valid),
@@ -459,15 +547,58 @@ module es40_soc
       .rsp_load_data(w_mv_rsp_load_data[127:0])
       );
 
+   /* the 53C810's own beats (SCRIPTS fetches, operands, Memory Move) */
+   logic w_sc_req_valid;
+   logic [`PA_WIDTH-1:0] w_sc_req_addr;
+   logic [4:0] w_sc_req_opcode;
+   logic [127:0] w_sc_req_store_data;
+   logic [15:0] w_sc_req_mask;
+
+   sym810 u_sym
+     (
+      .clk(clk),
+      .reset(reset),
+      .host_valid(w_sym_sel),
+      .host_st(c_mem_req_opcode == 5'd7),
+      .host_line(c_mem_req_addr[7:4]),
+      .host_mask(c_mem_req_mask),
+      .host_wdata(c_mem_req_store_data[127:0]),
+      .host_done(w_sym_done),
+      .host_rdata(w_sym_rdata),
+      .cfg_cmd(sym_cfg_cmd),
+      .cfg_io_base(sym_io_base),
+      .cfg_mem_base(sym_mem_base),
+      .win_en(sym_win_en),
+      .win_sg(sym_win_sg),
+      .win_base(sym_win_base),
+      .win_mask(sym_win_mask),
+      .win_tba(sym_win_tba),
+      .ns_per_cycle(sym_ns_per_cycle),
+      .irq(sym_irq),
+      .mem_req_valid(w_sc_req_valid),
+      .mem_req_addr(w_sc_req_addr),
+      .mem_req_opcode(w_sc_req_opcode),
+      .mem_req_store_data(w_sc_req_store_data),
+      .mem_req_mask(w_sc_req_mask),
+      .mem_rsp_valid(w_mv_rsp_valid & !dma_busy),
+      .mem_rsp_load_data(w_mv_rsp_load_data[127:0]),
+      .dbg_insn_done(sym_insn_done),
+      .dbg_insn_dsp(sym_insn_dsp),
+      .dbg_regs(sym_dbg_regs),
+      .dbg_carry(sym_dbg_carry)
+      );
+
+   /* the shim's one upstream port: the mover while it is busy, else the 53C810
+    * (which never asks while it has the mover working) */
    dma_snoop_shim u_shim
      (
       .clk(clk),
       .reset(reset),
-      .up_req_valid(w_mv_req_valid),
-      .up_req_addr(w_mv_req_addr),
-      .up_req_opcode(w_mv_req_opcode),
-      .up_req_store_data(w_mv_req_store_data),
-      .up_req_mask(w_mv_req_mask),
+      .up_req_valid(dma_busy ? w_mv_req_valid : w_sc_req_valid),
+      .up_req_addr(dma_busy ? w_mv_req_addr : w_sc_req_addr),
+      .up_req_opcode(dma_busy ? w_mv_req_opcode : w_sc_req_opcode),
+      .up_req_store_data(dma_busy ? w_mv_req_store_data : w_sc_req_store_data),
+      .up_req_mask(dma_busy ? w_mv_req_mask : w_sc_req_mask),
       .up_rsp_valid(w_mv_rsp_valid),
       .up_rsp_load_data(w_mv_rsp_load_data),
       .dn_req_valid(w_dn_req_valid),
@@ -513,7 +644,7 @@ module es40_soc
 	n_win_rsp = r_win_rsp;
 	n_win_tag = r_win_tag;
 	n_win_rdata = r_win_rdata;
-	if(w_win_sel)
+	if(w_io_sel)
 	  begin
 	     n_win_busy = 1'b1;
 	     n_win_tag = c_mem_req_tag;
@@ -522,6 +653,11 @@ module es40_soc
 	  begin
 	     n_win_rsp = 1'b1;
 	     n_win_rdata = w_win_rdata;
+	  end
+	if(w_sym_done)
+	  begin
+	     n_win_rsp = 1'b1;
+	     n_win_rdata = w_sym_rdata;
 	  end
 	if(w_win_deliver)
 	  begin

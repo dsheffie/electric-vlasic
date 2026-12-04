@@ -790,7 +790,28 @@ module axi_is_the_worst_v1_0 #
 	       .dma_cmd_spa(32'd0),
 	       .dma_cmd_len(24'd0),
 	       .dma_busy(),
-	       .dma_done()
+	       .dma_done(),
+	       /* the 53C810 : disabled (command 0) until the ARM drives its header and windows */
+	       .sym_cfg_cmd(8'd0),
+	       .sym_io_base(24'd0),
+	       .sym_mem_base(24'd0),
+	       .sym_win_en(4'd0),
+	       .sym_win_sg(4'd0),
+	       .sym_win_base(48'd0),
+	       .sym_win_mask(48'd0),
+	       .sym_win_tba(100'd0),
+	       .sym_ns_per_cycle(8'd10),
+	       .sym_irq(),
+	       .sym_insn_done(),
+	       .sym_insn_dsp(),
+	       .sym_acc_done(),
+	       .sym_acc_st(),
+	       .sym_acc_pa(),
+	       .sym_acc_mask(),
+	       .sym_acc_wdata(),
+	       .sym_acc_rdata(),
+	       .sym_dbg_regs(),
+	       .sym_dbg_carry()
 	       );
 
    // tie-offs for the Henry/Kodiak status, debug taps and devices the ES40 does not have

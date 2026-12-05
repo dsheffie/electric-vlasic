@@ -8,7 +8,7 @@ CXX ?= g++
 OPT = -O2
 CXXFLAGS = -std=c++17 -g $(OPT) -I. -I../common -I$(AXPCORE) -I$(DRV) -MMD
 LIBS = -lboost_program_options
-OBJ = es40_arm.o driver.o es40_board.o sym810.o scsi_disk.o loadelf.o
+OBJ = es40_arm.o driver.o es40_board.o sym810.o s3vga.o axfb.o vnc.o scsi_disk.o loadelf.o
 
 es40_arm: $(OBJ)
 	$(CXX) $(CXXFLAGS) $(OBJ) $(LIBS) -o $@

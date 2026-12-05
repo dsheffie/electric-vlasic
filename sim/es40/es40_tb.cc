@@ -2111,6 +2111,7 @@ int main(int argc, char **argv) {
   tb->win_ans_seq = 0;
   tb->mem2_rsp_valid = 0;
   tb->dma_cmd_valid = 0;
+  tb->sym_rtl = g_sym ? 1 : 0;   /* without --sym810 the board model owns pci0.3 */
   reset_core(tb, cycle, s->pc);
 
   

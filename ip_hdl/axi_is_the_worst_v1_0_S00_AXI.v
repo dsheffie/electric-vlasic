@@ -133,6 +133,7 @@ module axi_is_the_worst_v1_0_S00_AXI #
     input  wire [31:0]			      vdma_stat0,        // read 0x22: MC VDMA {non-fill starts[23:0], last mode[7:0]}
     input  wire [31:0]			      vdma_stat1,        // read 0x23: MC VDMA {fill starts[15:0], other DMA reg writes[15:0]}
     output wire [5:0]			      pmu_sel,           // write 0x24 [5:0]: HW_TOPDOWN counter [4:0], high half [5]
+    output wire [31:0]			      fb_decode,         // write 0x26: axfb BAR0 decode {BAR0[31:23], enable}
     input  wire [31:0]			      pmu_data,          // read 0x02: the selected counter half
     input  wire				      gio_pend,          // read 0x21 [31]
     input  wire [31:0]			      gio_pend_seq,      // read 0x21 [30:0]
@@ -478,6 +479,7 @@ module axi_is_the_worst_v1_0_S00_AXI #
    assign gio_ans_seq = slv_reg34;
    assign gio_cons    = slv_reg35;
    assign pmu_sel = slv_reg36[5:0];
+   assign fb_decode = slv_reg38;
    assign ext_irq     = slv_reg42;
 
    

@@ -107,6 +107,7 @@ module axi_is_the_worst_v1_0 #
     );
    wire [31:0] 					w_controlreg,w_baseaddr,w_status;
    wire [31:0]					w_addrmask;
+   wire [31:0]					w_fb_decode;
    
    /* Full 36-bit physical address.  henry_soc drives PA_WIDTH=36; truncating it
     * here dropped PA[35:32] AND defeated the out-of-range poison, because
@@ -404,6 +405,7 @@ module axi_is_the_worst_v1_0 #
    axi_is_the_worst_v1_0_S00_AXI # ( .C_S_AXI_DATA_WIDTH(C_S00_AXI_DATA_WIDTH), .C_S_AXI_ADDR_WIDTH(C_S00_AXI_ADDR_WIDTH))
    axi_is_the_worst_v1_0_S00_AXI_inst (
 				       .controlreg(w_controlreg),
+				       .fb_decode(w_fb_decode),
 				       .base(w_baseaddr),
 				       .mask(w_addrmask),
 				       .status(w_status),
@@ -651,7 +653,40 @@ module axi_is_the_worst_v1_0 #
 
    // Add user logic here
 
-   wire [31:0] w_ext_flush_stat = 32'd0;     // S00_AXI read 0x25 (Henry/Kodiak debug, unused)
+   /* the DMA mover, driven by the ARM's board model for its 53C810 (the
+    * es40_soc dma_cmd_* port; docs/es40/scsi-53c810.md, the ARM-model route):
+    *   write 0x1A : guest byte address        write 0x1B : [31] to guest, [23:0] bytes
+    *   write 0x1C : a new value issues the command (the mover takes it when idle)
+    *   read 0x25  : [31:16] commands done (mod 2^16), [1] busy
+    * the staging side is fixed at MV_SPA, 8 MB into the window's staging region */
+   localparam [31:0] MV_SPA = 32'h1e800000;
+   wire w_mv_busy, w_mv_done;
+   reg [31:0] r_mv_seq;
+   reg r_mv_go;
+   reg [15:0] r_mv_done_cnt;
+   always @(posedge s00_axi_aclk)
+     begin
+	if(w_reset | w_rvcontrol[0])
+	  begin
+	     r_mv_seq <= w_ring_scsi_rd_seq;
+	     r_mv_go <= 1'b0;
+	     r_mv_done_cnt <= 16'd0;
+	  end
+	else
+	  begin
+	     r_mv_go <= (w_ring_scsi_rd_seq != r_mv_seq) & !w_mv_busy & !r_mv_go;
+	     if((w_ring_scsi_rd_seq != r_mv_seq) & !w_mv_busy & !r_mv_go)
+	       begin
+		  r_mv_seq <= w_ring_scsi_rd_seq;
+	       end
+	     if(w_mv_done)
+	       begin
+		  r_mv_done_cnt <= r_mv_done_cnt + 16'd1;
+	       end
+	  end
+     end
+
+   wire [31:0] w_ext_flush_stat = {r_mv_done_cnt, 14'd0, 1'b0, w_mv_busy};   // S00_AXI read 0x25 : reads {done, 14'd0, busy, 0}
    wire [31:0] w_ext_flush_cycles = 32'd0;   // S00_AXI read 0x24
    /* Electric Vlasic ES40 : es40_soc = axpcore (21264) + the PA<43> split.  Guest
     * DRAM goes out on lane 0 of the M00 master; every I/O-space access (Tsunami,
@@ -677,6 +712,10 @@ module axi_is_the_worst_v1_0 #
    wire [31:0] w_soc_mem2_req_addr;
    assign w_mem2_req_addr = {4'd0, w_soc_mem2_req_addr};
    wire [63:0] w_retire_pc, w_retire_two_pc, w_epc_soc;
+   /* the retire ring's register writebacks (below) */
+   wire [6:0]  w_rr_ptr0, w_rr_ptr1;
+   wire [63:0] w_rr_data0, w_rr_data1;
+   wire        w_rr_val0, w_rr_val1;
    assign w_pc = w_retire_pc[31:0];
    assign w_pc2 = w_retire_two_pc[31:0];
    assign w_epc64 = w_epc_soc;
@@ -747,12 +786,12 @@ module axi_is_the_worst_v1_0 #
 	       .iq_one_valid(),
 	       .iq_none_valid(),
 	       .in_branch_recovery(),
-	       .retire_reg_ptr(),
-	       .retire_reg_data(),
-	       .retire_reg_valid(),
-	       .retire_reg_two_ptr(),
-	       .retire_reg_two_data(),
-	       .retire_reg_two_valid(),
+	       .retire_reg_ptr(w_rr_ptr0),
+	       .retire_reg_data(w_rr_data0),
+	       .retire_reg_valid(w_rr_val0),
+	       .retire_reg_two_ptr(w_rr_ptr1),
+	       .retire_reg_two_data(w_rr_data1),
+	       .retire_reg_two_valid(w_rr_val1),
 	       .retire_valid(w_pc_valid),
 	       .retire_two_valid(w_pc2_valid),
 	       .rob_empty(),
@@ -784,14 +823,16 @@ module axi_is_the_worst_v1_0 #
 	       .mem2_rsp_valid(w_mem2_rsp_valid),
 	       .mem2_rsp_load_data(w_mem2_load_data),
 	       /* the DMA mover's command port: sym810.sv will drive it, nothing does yet */
-	       .dma_cmd_valid(1'b0),
-	       .dma_cmd_to_guest(1'b0),
-	       .dma_cmd_gpa(32'd0),
-	       .dma_cmd_spa(32'd0),
-	       .dma_cmd_len(24'd0),
-	       .dma_busy(),
-	       .dma_done(),
-	       /* the 53C810 : disabled (command 0) until the ARM drives its header and windows */
+	       .dma_cmd_valid(r_mv_go),
+	       .dma_cmd_to_guest(w_ring_scsi_rd_beats[31]),
+	       .dma_cmd_gpa(w_ring_scsi_cq_cons),
+	       .dma_cmd_spa(MV_SPA),
+	       .dma_cmd_len(w_ring_scsi_rd_beats[23:0]),
+	       .dma_busy(w_mv_busy),
+	       .dma_done(w_mv_done),
+	       /* the 53C810 is the ARM's board model (sym_rtl 0) : sym810.sv idle */
+	       .sym_rtl(1'b0),
+	       .fb_decode(w_fb_decode),
 	       .sym_cfg_cmd(8'd0),
 	       .sym_io_base(24'd0),
 	       .sym_mem_base(24'd0),
@@ -814,6 +855,66 @@ module axi_is_the_worst_v1_0 #
 	       .sym_dbg_carry()
 	       );
 
+   /* retire ring (debug) : the last 512 retire cycles, both slots
+    *   {pc[31:0], {v, reg_v, 23'd0, reg_ptr[6:0]}, data[31:0], data[63:32]} x 2 = 8 words.
+    * write 0x0B (bp_wp_val) : match value, 0 = off.  the first retired register
+    * write whose low 32 bits equal it triggers (so a sign-extended KSEG return
+    * address works); the ring then records 16 more retire cycles and freezes
+    * (until the core is reset).
+    *   write 0x17 (dbg_trace_index) : {row[8:0], word[2:0]}
+    *   read 0x18 : that word (registered : read it twice after a new index)
+    *   read 0x19 : {r_rr_frozen, r_rr_trig, 5'd0, r_rr_wptr[8:0]} */
+   reg [255:0] r_rr_mem [0:511];
+   reg [8:0]   r_rr_wptr;
+   reg 	       r_rr_trig, r_rr_frozen;
+   reg [6:0]   r_rr_left;
+   reg [255:0] r_rr_rd;
+   wire        w_rr_any = w_pc_valid | w_pc2_valid;
+   wire        w_rr_hit = (w_bp_wp_val != 32'd0) &
+	       ((w_rr_val0 & (w_rr_data0[31:0] == w_bp_wp_val)) |
+		(w_rr_val1 & (w_rr_data1[31:0] == w_bp_wp_val)));
+   always @(posedge s00_axi_aclk)
+     begin
+	if(w_rr_any & !r_rr_frozen)
+	  begin
+	     r_rr_mem[r_rr_wptr] <= {w_rr_data1, 1'b0, w_rr_val1, w_pc2_valid, 22'd0, w_rr_ptr1, w_retire_two_pc[31:0],
+				     w_rr_data0, 1'b0, w_rr_val0, w_pc_valid, 22'd0, w_rr_ptr0, w_retire_pc[31:0]};
+	  end
+	r_rr_rd <= r_rr_mem[w_trace_index[11:3]];
+     end
+   always @(posedge s00_axi_aclk)
+     begin
+	if(w_reset | w_rvcontrol[0])
+	  begin
+	     r_rr_wptr <= 9'd0;
+	     r_rr_trig <= 1'b0;
+	     r_rr_frozen <= 1'b0;
+	     r_rr_left <= 7'd16;
+	  end
+	else if(w_rr_any & !r_rr_frozen)
+	  begin
+	     r_rr_wptr <= r_rr_wptr + 9'd1;
+	     if(r_rr_trig | w_rr_hit)
+	       begin
+		  r_rr_trig <= 1'b1;
+		  r_rr_left <= r_rr_left - 7'd1;
+		  if(r_rr_left == 7'd1)
+		    begin
+		       r_rr_frozen <= 1'b1;
+		    end
+	       end
+	  end
+     end
+   assign w_trace_data = (w_trace_index[2:0] == 3'd0) ? r_rr_rd[31:0] :
+			 (w_trace_index[2:0] == 3'd1) ? r_rr_rd[63:32] :
+			 (w_trace_index[2:0] == 3'd2) ? r_rr_rd[95:64] :
+			 (w_trace_index[2:0] == 3'd3) ? r_rr_rd[127:96] :
+			 (w_trace_index[2:0] == 3'd4) ? r_rr_rd[159:128] :
+			 (w_trace_index[2:0] == 3'd5) ? r_rr_rd[191:160] :
+			 (w_trace_index[2:0] == 3'd6) ? r_rr_rd[223:192] :
+			 r_rr_rd[255:224];
+   assign w_trace_wptr = {r_rr_frozen, r_rr_trig, 5'd0, r_rr_wptr};
+
    // tie-offs for the Henry/Kodiak status, debug taps and devices the ES40 does not have
    assign w_istate = 3'd0;
    assign w_l2rsp_state = 4'd0;
@@ -822,8 +923,6 @@ module axi_is_the_worst_v1_0 #
    assign w_dbg_head_status = 32'd0;
    assign w_dbg_frozen = 3'd0;
    assign w_dbg_wp_data = 32'd0;
-   assign w_trace_data = 32'd0;
-   assign w_trace_wptr = 16'd0;
    assign w_wf_epc = 32'd0;
    assign w_wf_badv = 32'd0;
    assign w_wf_stat = 32'd0;

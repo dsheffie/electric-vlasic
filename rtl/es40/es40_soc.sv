@@ -142,6 +142,8 @@ module es40_soc
 	dma_cmd_len,
 	dma_busy,
 	dma_done,
+	sym_rtl,
+	fb_decode,
 	sym_cfg_cmd,
 	sym_io_base,
 	sym_mem_base,
@@ -270,6 +272,14 @@ module es40_soc
    output logic dma_busy;
    output logic dma_done;
    // ---- the 53C810 (sym810): PCI config and Pchip0 DMA windows from the board model ----
+   /* 1 : pci0.3 is sym810.sv here; 0 : the ARM's board model is the 53C810
+    * (axpcore sym810_t, its DMA through the mover's command port), so every
+    * access to it, configuration registers 80h-FFh included, goes out the window */
+   input logic sym_rtl;
+   /* axfb's framebuffer (BAR0, 8 MB) in guest DRAM space: {BAR0[31:23], 22'd0,
+    * enable} from the board model.  A hit in hose 0 dense memory goes out the
+    * DRAM side at FB_PA + offset, uncached, instead of through the window */
+   input logic [31:0] fb_decode;
    input logic [7:0] sym_cfg_cmd;
    input logic [31:8] sym_io_base;
    input logic [31:8] sym_mem_base;
@@ -418,7 +428,9 @@ module es40_soc
    logic r_win_rsp, n_win_rsp;            /* its answer, waiting for the response port */
    logic [`LG_L2_REQ_TAGS-1:0] r_win_tag, n_win_tag;
    logic [127:0] r_win_rdata, n_win_rdata;
-   wire w_io = c_mem_req_uncached;
+   localparam logic [31:0] FB_PA = 32'h18000000;   /* unused by the guest (RAM is 256 MB) */
+   wire w_fb_hit;
+   wire w_io = c_mem_req_uncached & !w_fb_hit;
    wire w_win_drained;
    wire w_io_sel;
    wire w_win_done;
@@ -437,7 +449,9 @@ module es40_soc
 	(w_pio[31:8] == sym_mem_base);
    wire w_sym_cfg = (w_pio[43:24] == 20'h801fe) & (w_pio[23:16] == 8'd0) & (w_pio[15:11] == 5'd3) &
 	(w_pio[10:8] == 3'd0) & w_pio[7];
-   wire w_sym_hit = w_sym_io | w_sym_mem | w_sym_cfg;
+   wire w_sym_hit = sym_rtl & (w_sym_io | w_sym_mem | w_sym_cfg);
+   assign w_fb_hit = c_mem_req_uncached & fb_decode[0] & (w_pio[43:32] == 12'h800) &
+	(w_pio[31:23] == fb_decode[31:23]);
    /* a 53C810 register access waits until the window is drained: the CPU's
     * stores through it are posted, and one that sets the controller's BARs or
     * the Pchip windows must take effect before it */
@@ -469,7 +483,7 @@ module es40_soc
    wire w_win_deliver = r_win_rsp & !mem_rsp_valid;
 
    assign mem_req_valid = c_mem_req_valid & !w_io;
-   assign mem_req_addr = c_mem_req_addr;
+   assign mem_req_addr = w_fb_hit ? {12'd0, FB_PA[31:23], c_mem_req_addr[22:0]} : c_mem_req_addr;
    assign mem_req_tag = c_mem_req_tag;
    assign mem_req_store_data = c_mem_req_store_data;
    assign mem_req_opcode = c_mem_req_opcode;

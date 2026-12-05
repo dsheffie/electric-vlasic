@@ -18,7 +18,7 @@ CXX            = clang++-14 -flto
 SF_DIR         = $(AXPCORE)/softfloat/build/Linux-x86_64-GCC
 SF_LIB         = $(SF_DIR)/softfloat.a
 CXXFLAGS       = -std=c++14 -g -O3 -fomit-frame-pointer -I$(VERILATOR_INC) -I$(VERILATOR_INC)/vltstd \
-                 -Iobj_dir -I$(AXPCORE) -I$(ARM)/common -I$(SF_DIR) -I$(AXPCORE)/softfloat/source/include
+                 -Iobj_dir -I$(AXPCORE)/sim -I$(AXPCORE)/board -I$(ARM)/common -I$(SF_DIR) -I$(AXPCORE)/softfloat/source/include
 LIBS           = -lboost_program_options -lboost_serialization -lunwind -lpthread
 
 # axpcore's checker, board model and helpers, built here from the core tree
@@ -26,7 +26,7 @@ CORE_CC  = loadelf interpret alpha_interp es40_board sym810 s3vga axfb vnc scsi_
 CORE_OBJ = $(addprefix core_,$(addsuffix .o,$(CORE_CC)))
 OBJ      = es40_tb.o verilated.o verilated_fst_c.o $(CORE_OBJ)
 
-SV_SRC = lint.vlt $(wildcard $(RTL)/es40/*.sv) $(wildcard $(RTL)/common/*.sv) $(wildcard $(AXPCORE)/*.sv) $(wildcard $(AXPCORE)/*.vh)
+SV_SRC = lint.vlt $(wildcard $(RTL)/es40/*.sv) $(wildcard $(RTL)/common/*.sv) $(wildcard $(AXPCORE)/rtl/*.sv) $(wildcard $(AXPCORE)/rtl/*.vh)
 VFLAGS ?=
 
 EXE = es40_tb
@@ -40,14 +40,16 @@ $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) --x-assign unique --unroll-count 512 $(VFLAGS) -cc --prefix Vcore_l1d_l1i \
-	  -y $(RTL)/common -y $(RTL)/es40 -y $(AXPCORE) +incdir+$(AXPCORE) \
-	  lint.vlt $(RTL)/es40/es40_soc.sv $(AXPCORE)/alpha_fp.sv +define+PIPETRACE --top-module es40_soc
+	  -y $(RTL)/common -y $(RTL)/es40 -y $(AXPCORE)/rtl +incdir+$(AXPCORE)/rtl \
+	  lint.vlt $(RTL)/es40/es40_soc.sv $(AXPCORE)/rtl/alpha_fp.sv +define+PIPETRACE --top-module es40_soc
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
 es40_tb.o : es40_tb.cc $(ARM)/common/win_service.h obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -c $< -o $@
 
-core_%.o : $(AXPCORE)/%.cc
+core_%.o : $(AXPCORE)/sim/%.cc
+	$(CXX) -MMD $(CXXFLAGS) -c $< -o $@
+core_%.o : $(AXPCORE)/board/%.cc
 	$(CXX) -MMD $(CXXFLAGS) -c $< -o $@
 
 verilated.o : $(VERILATOR_INC)/verilated.cpp

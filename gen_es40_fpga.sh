@@ -22,9 +22,9 @@ HDL="$ROOT/hdl"
 echo "[gen_es40_fpga] axpcore @ $AXPCORE ($(git -C "$AXPCORE" rev-parse --short HEAD 2>/dev/null)$(git -C "$AXPCORE" diff --quiet 2>/dev/null || echo ' +local changes'))"
 echo "[gen_es40_fpga] electric-vlasic @ $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)$(git -C "$ROOT" diff --quiet 2>/dev/null || echo ' +local changes')"
 
-CORE=$(cd "$AXPCORE" && ls *.sv | grep -vE '^(tb_|ev5_tb|perfect_l1i|tlb\.sv)' | sed "s#^#$AXPCORE/#")
+CORE=$(cd "$AXPCORE/rtl" && ls *.sv | grep -vE '^(tb_|ev5_tb|perfect_l1i|tlb\.sv)' | sed "s#^#$AXPCORE/rtl/#")
 OUT="$(mktemp)"
-sv2v -I"$AXPCORE" $CORE "$ROOT"/rtl/common/*.sv "$ROOT"/rtl/es40/*.sv > "$OUT"
+sv2v -I"$AXPCORE/rtl" $CORE "$ROOT"/rtl/common/*.sv "$ROOT"/rtl/es40/*.sv > "$OUT"
 [ -s "$OUT" ] || { echo "[gen_es40_fpga] ERROR: empty sv2v output" >&2; exit 1; }
 if grep -q 'import "DPI-C"' "$OUT"; then
   echo "[gen_es40_fpga] ERROR: a DPI import reached the FPGA netlist" >&2

@@ -11,7 +11,7 @@ out-of-order Alpha core.  They are the Alpha siblings of **henry** (SGI IP22 on 
 
 | platform | CPU | core logic | golden reference | status |
 |----------|-----|------------|------------------|--------|
-| **ES40** (AlphaServer ES40) | 21264 / EV68 | 21272 "Tsunami" | ES40-Emu (SRM, AlphaBIOS, NT4, VMS) | SRM console from reset on the RTL, in lockstep; SoC + ARM window in co-sim |
+| **ES40** (AlphaServer ES40) | 21264 / EV68 | 21272 "Tsunami" | ES40-Emu (SRM, AlphaBIOS, NT4, VMS) | on silicon: SRM, Tru64 5.0 multi-user, Windows NT 4.0 SP6 to the desktop (own `axfb` display, VNC keyboard + mouse) |
 | **164LX** (AlphaPC 164LX) | 21164A / EV56 | 21174 "Pyxis" | the ISS board model (no 21164 board emulator exists) | spec only |
 
 The OS ladder on both: Linux, then the firmware's own boot flow (SRM / AlphaBIOS), then Windows NT 4.0
@@ -28,23 +28,29 @@ ARM's own servicer source, so the FPGA's device path is checked in lockstep befo
 ```
 electric-vlasic/
 ├── docs/            # common/ (the ARM window), es40/, lx164/ (address maps, firmware, plans)
-├── axpcore/         # git submodule — the CPU (core RTL, PAL substrates, ISS, checker, ES40 board model)
+├── axpcore/         # git submodule — the CPU (core RTL, PAL substrates, ISS, checker) and the
+│                    #   C++ ES40 board model (es40_board_t, sym810, s3vga, axfb, VNC)
 ├── rtl/
-│   ├── common/      #   arm_window.sv — the ARM-served I/O window
-│   ├── es40/        #   es40_soc.sv — axpcore + the PA<43> split + the window
-│   └── lx164/       #   (to come)
+│   ├── common/      #   arm_window.sv — the ARM-served I/O window; mem_arbiter.sv, dma_snoop_shim.sv
+│   └── es40/        #   es40_soc.sv — axpcore + the PA<43> split + the window + the axfb decode;
+│                    #   dma_mover.sv (PCI DMA via the core's snoop port), sym810.sv (53C810 in RTL)
 ├── arm/
 │   ├── common/      #   win_service.h — the window's servicer (board program AND co-sim)
 │   └── es40/        #   es40_arm — the ES40 board program (es40_board_t behind the window)
 ├── sim/
 │   └── es40/        #   es40_tb — Verilator co-sim of es40_soc, lockstep vs axpcore's ISS
 ├── ip_hdl/          # the Ultra96 AXI shell (Kodiak's axi_is_the_worst around es40_soc)
-└── gen_es40_fpga.sh # sv2v axpcore + rtl/ into the IP's netlist (hdl/ -> the IP's hdl dir)
+├── nt/              # Windows NT 4.0: axfb/ (the display miniport), tools/ (kdcli.py, vncc.py)
+├── tools/
+│   └── scsi_hammer/ #   Linux initramfs that replays NT's SCSI commands + random I/O, checked
+├── gen_es40_fpga.sh # sv2v axpcore + rtl/ into the IP's netlist
+└── hdl              # (untracked) your symlink -> the Vivado IP's hdl dir; gen_es40_fpga.sh writes there
 ```
 
 Division of labour: everything CPU-side (core, caches, PAL substrates, the ISS cpu model, the lockstep
-checker) lives in axpcore; everything board-side (SoC tops, the window, ARM programs, boot flows) lives
-here.
+checker) lives in axpcore; the board's C++ device models live there too, so the ISS runs the same
+board; everything FPGA-side (SoC tops, the window, DMA, ARM programs, boot flows, guest drivers)
+lives here.
 
 ## Getting it
 

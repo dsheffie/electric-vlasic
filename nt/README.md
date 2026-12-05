@@ -21,8 +21,16 @@ AlphaBIOS's x86 emulator, which is where the S3 path dies on the FPGA.
 
 Run it with `--fb` (alpha_iss / es40_arm). On the FPGA, es40_arm hands BAR0
 to the PL (S00 0x26, `es40_soc` `fb_decode`), which serves the framebuffer
-from DDR at 0x18000000. Use `--vnc PORT` for the screen plus keyboard and
-mouse.
+from DDR at 0x18000000.
+
+Screen, keyboard and mouse:
+- **Board:** run `arm/es40/es40_vnc.sh start` (Xtightvnc on `:4`, VNC port
+  5904, the board's VNC password file), then `es40_arm --fb --display :4`
+  with `XAUTHORITY=/home/root/.es40vnc.auth`. Don't add `--fb-snap`. Its
+  per-100 ms snapshot through the uncached mapping starves the window and NT
+  stalls.
+- **ISS:** `alpha_iss --fb --vnc PORT [--vnc-password PW]` is axpcore's own
+  RFB server.
 
 ## tools/
 

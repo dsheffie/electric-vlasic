@@ -31,7 +31,8 @@
  * straight at DRAM: the core's caches are write-back.  The mover's staging
  * buffer is 8 MB into the window's staging region.
  *
- * axfb (--fb): our framebuffer at pci0.4; once the guest sets BAR0 the PL
+ * axfb (--fb): our framebuffer at pci0.4 (--display :4 shows it, with the
+ * keyboard and mouse, in a window on es40_vnc.sh's Xtightvnc); once the guest sets BAR0 the PL
  * decodes it (S00 0x26) and its accesses go to DDR at 0x18000000, which the
  * board model's snapshot reads -- they never come through the window.
  *
@@ -57,6 +58,7 @@
 #include "globals.hh"
 #include "loadelf.hh"
 #include "win_service.h"
+#include "x_display.hh"
 
 namespace po = boost::program_options;
 
@@ -274,6 +276,8 @@ int main(int argc, char *argv[]) {
   std::string srm, stub, flash, toy, dpr, disk0, dka0, vga_rom, vga_snap;
   int com2_port = 0;
   int vnc_port = 0;
+  std::string display;
+  std::string vnc_password;
   bool fb_on = false;
   std::string fb_snap;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
@@ -290,6 +294,8 @@ int main(int argc, char *argv[]) {
       ("dka0", po::value<std::string>(&dka0), "disk image for SCSI ID 0 on the 53C810 at pci0.3 (writes stay in memory; the file is never modified)")
       ("com2-tcp", po::value<int>(&com2_port), "COM2 on this TCP port (a kernel debugger : NT /DEBUGPORT=COM2)")
       ("vnc", po::value<int>(&vnc_port), "the axfb screen + keyboard + mouse over VNC on this TCP port (5900 = :0)")
+      ("display", po::value<std::string>(&display), "with --fb : the screen in a window on this X display (es40_vnc.sh's Xtightvnc, :4), its keyboard + mouse as PS/2")
+      ("vnc-password", po::value<std::string>(&vnc_password), "VNC Authentication with this password (8 characters at most; macOS Screen Sharing needs one)")
       ("fb", po::bool_switch(&fb_on), "axfb (our dumb PCI framebuffer) at pci0.4")
       ("fb-snap", po::value<std::string>(&fb_snap), "write the axfb picture to <base>.ppm as it changes")
       ("vga", po::value<std::string>(&vga_rom), "S3 Trio64 at pci0.2 with this BIOS ROM (86c764x1.bin)")
@@ -339,6 +345,7 @@ int main(int argc, char *argv[]) {
 
   /* the board, and the console where the SROM leaves it */
   g_board = new es40_board_t(&g_cpu, MEM_BITS);
+  g_board->vnc.password = vnc_password;
   if((not flash.empty() and not g_board->load_flash(flash.c_str())) or
      (not toy.empty() and not g_board->load_toy(toy.c_str())) or
      (not dpr.empty() and not g_board->load_dpr(dpr.c_str())) or
@@ -355,6 +362,12 @@ int main(int argc, char *argv[]) {
     g_board->fb.use_vram(dram + FB_PA);
     g_board->fb_decode = arm_fb_decode;
   }
+  if(not display.empty() and
+     (not fb_on or not x_display_start(display, &g_board->fb, phys_addr + FB_PA))) {
+    fprintf(stderr, "es40_arm: --display needs --fb and a 24-bit X display\n");
+    return 1;
+  }
+  std::deque<x_input_t> x_in;
   g_board->guest_dma = arm_guest_dma;
   g_board->vga_snap = vga_snap;
   if(not es40_load_srm_rom(dram, srm.c_str())) {
@@ -444,6 +457,18 @@ int main(int argc, char *argv[]) {
       /* the clocked events (the interval timer) */
       board_time();
       g_board->board_tick();
+      if(not display.empty()) {
+	x_display_input(&x_in);
+	for(const x_input_t &e : x_in) {
+	  if(e.mouse) {
+	    g_board->mouse_motion(e.dx, e.dy, e.buttons);
+	  }
+	  else {
+	    g_board->key_event(e.keysym, e.down);
+	  }
+	}
+	x_in.clear();
+      }
       struct pollfd pfd = {0, POLLIN, 0};
       if(poll(&pfd, 1, 0) > 0) {
 	uint8_t ch;
@@ -460,6 +485,7 @@ int main(int argc, char *argv[]) {
       g_d->write32(REG_EIR, eir);
     }
   }
+  x_display_stop();
   if(tty) {
     tcsetattr(0, TCSANOW, &old_tio);
   }

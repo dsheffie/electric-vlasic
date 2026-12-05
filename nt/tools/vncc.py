@@ -2,13 +2,16 @@
 """vncc.py -- a scripted RFB client for testing the board's VNC server.
 
   vncc.py host:port shot OUT.ppm          one full frame to a PPM
-  vncc.py host:port keys 'text' ...       type; {ret} {tab} {esc} {cad} (ctrl+alt+del)
+  vncc.py host:port keys 'text' ...       type; {ret} {tab} {esc} {f1}..{f12}, {cad} (ctrl+alt+del),
+                                          combos {alt+f4} {ctrl+esc}
   vncc.py host:port move X Y [click]      move the pointer (and left-click)
+VNCPASS=... in the environment for a server with a password.
 """
-import socket, struct, sys, time
+import os, socket, struct, subprocess, sys, time
 
 KS = {'ret': 0xff0d, 'tab': 0xff09, 'esc': 0xff1b, 'bs': 0xff08,
-      'ctrl': 0xffe3, 'alt': 0xffe9, 'del': 0xffff, 'shift': 0xffe1}
+      'ctrl': 0xffe3, 'alt': 0xffe9, 'del': 0xffff, 'shift': 0xffe1,
+      **{'f%d' % i: 0xffbe + i - 1 for i in range(1, 13)}}
 
 
 class C:
@@ -19,9 +22,21 @@ class C:
         self.s.sendall(b'RFB 003.008\n')
         n = self.rx(1)[0]
         types = self.rx(n)
-        assert 1 in types, types
-        self.s.sendall(b'\x01')
-        assert struct.unpack('>I', self.rx(4))[0] == 0
+        if 1 in types:
+            self.s.sendall(b'\x01')
+        else:
+            # VNC Authentication : DES-ECB of the challenge, key = the
+            # password's bytes bit-reversed (openssl, single DES = legacy provider)
+            assert 2 in types, types
+            self.s.sendall(b'\x02')
+            chal = self.rx(16)
+            pw = os.environ['VNCPASS'].encode()[:8].ljust(8, b'\0')
+            key = bytes(int('{:08b}'.format(b)[::-1], 2) for b in pw)
+            resp = subprocess.run(['openssl', 'enc', '-des-ecb', '-nopad', '-K', key.hex(),
+                                   '-provider', 'legacy', '-provider', 'default'],
+                                  input=chal, capture_output=True, check=True).stdout
+            self.s.sendall(resp)
+        assert struct.unpack('>I', self.rx(4))[0] == 0, 'authentication failed'
         self.s.sendall(b'\x01')
         self.w, self.h = struct.unpack('>HH', self.rx(4))
         self.rx(16)
@@ -86,6 +101,17 @@ class C:
                     time.sleep(0.2)
                     for k in ('del', 'alt', 'ctrl'):
                         self.key(KS[k], 0)
+                        time.sleep(0.05)
+                elif '+' in name:
+                    # {alt+f4} {ctrl+esc} : hold the modifiers, tap the last key
+                    parts = name.split('+')
+                    for m in parts[:-1]:
+                        self.key(KS[m], 1)
+                        time.sleep(0.05)
+                    last = parts[-1]
+                    self.tap(KS[last] if last in KS else ord(last))
+                    for m in reversed(parts[:-1]):
+                        self.key(KS[m], 0)
                         time.sleep(0.05)
                 else:
                     self.tap(KS[name])
